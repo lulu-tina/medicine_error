@@ -1,0 +1,75 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+This is a pharmacy dispensing error (調劑錯誤) analysis project for a hospital. It processes monthly error records from 2025/01–2026/02, performs trend analysis, and generates charts for reporting.
+
+The code is organized into four modules (`data_processing.py`, `analysis.py`, `visualization.py`, `main.py`). `調劑錯誤明細_0326.py` is the original Colab-exported monolithic script kept for reference.
+
+## Running the Analysis
+
+```bash
+cd D:/Claude_coding/medicine_error
+python main.py
+```
+
+Dependencies: `pandas`, `numpy`, `matplotlib`, `seaborn`, `openpyxl`
+
+## Module Structure
+
+| File | Responsibility |
+|---|---|
+| `main.py` | Entry point — calls all stages in order |
+| `data_processing.py` | Loading, preprocessing, and merging data |
+| `analysis.py` | Pure statistical analysis functions (no side-effects) |
+| `visualization.py` | All matplotlib/seaborn plotting functions |
+
+`調劑錯誤明細_0326.py` is the original Colab-exported script kept for reference.
+
+## Directory Structure
+
+- `00_input/*.xlsx` — monthly dispensing error Excel files (one per month or range, e.g. `202501_202506.xlsx`)
+- `00_input/MedicationSummary/*.xlsx` — OPD prescription volume + `<10min` achievement rate sheets (named `2025_10minRateOfMedication.xlsx`, etc.)
+- `fonts/NotoSansCJK-Regular.otf` — bundled CJK font for matplotlib Chinese text rendering
+- `content/` — output directory for saved charts (`trend.png`, `bar.png`)
+- `merged.xlsx`, `test.xlsx`, `try.xlsx` — intermediate/debug exports
+
+## Key Data Concepts
+
+**Input columns** (from error Excel files):
+- `開藥日` — prescription date in ROC calendar format (7-digit string, e.g. `1140101` = 2025-01-01)
+- `領藥號` — dispensing number; first digit determines source type (`6`=藥車, `4/7/8`=住院線上)
+- `扣庫別` — stock category: `門診` (OPD), `住院` (inpatient), `急診` (ER)
+- `錯誤狀態` — `Dispensing Error` vs. `Near Miss`
+- `藥品組合` — derived tuple of sorted `(對的藥品代碼, 錯的藥品代碼)`; used to find recurring drug pair errors
+
+**Derived datasets:**
+- `df_all` — all departments combined
+- `df_ud_all` — inpatient + ER only
+- `df_opd_all` — OPD only
+- `dfs_named` — dict of rolling 3-month windows keyed by `"YYYY-MM_YYYY-MM"`, from 2026-02 backwards
+
+**調劑來源 logic** (derived from 扣庫別 + 領藥號 first digit):
+- `藥車`: 住院 + 領藥號 starts with `6`
+- `住院線上`: 住院 + 領藥號 starts with `4`, `7`, or `8`
+- `住院其他`: 住院 + other first digits
+- `急診` / `門診`: from 扣庫別 directly
+
+## Font Handling
+
+The script uses `fonts/NotoSansCJK-Regular.otf` for matplotlib Chinese labels. It falls back to `Microsoft JhengHei` (Windows system font) if the file is missing. `BASE_DIR` is set from `__file__` (when run as a script) or `os.getcwd()` (when run interactively).
+
+## Analysis Pipeline
+
+1. **Data preprocessing** (`data_processing.preprocess_excel`) — ROC date parsing, 調劑來源 derivation, 藥品組合 tuple creation
+2. **Monthly merge** (`load_all_error_data`) — concatenate all input files into `df_all`, `df_ud_all`, `df_opd_all`
+3. **3-month rolling windows** (`build_quarterly_windows`) — `dfs_named` dict built by walking backwards from 2026-02
+4. **Monthly Dispensing Error rate trend** — line chart saved to `content/trend.png`
+5. **Top drug pair errors per window** — table by 藥品組合
+6. **Cross-window high-risk drug pairs** — aggregated by 出現區間數 + 總錯次數
+7. **New staff (F-prefixed codes) error analysis** — identifies top-3 newest staff per window by numeric suffix of 調劑人員代碼
+8. **Weekday error patterns** — heatmap and faceted line plots by 調劑來源
+9. **Error reasons (錯誤原因)** — pie charts per window + line trend
+10. **OPD prescription volume vs. error rate** — merges `MedicationSummary_df` with `df_opd_all`; scatter plot with regression and outlier annotation
