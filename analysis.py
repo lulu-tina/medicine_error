@@ -18,13 +18,103 @@ def calc_monthly_error_rate(df_all):
     return table["Dispensing Error"].sort_index()
 
 
+def _add_direction_and_source(base, sub, total_col):
+    """
+    Adds 配錯次數 and 錯誤來源 to `base`, replacing its 對的藥品 / 錯的藥品 with the
+    names from the majority-direction perspective.
+
+    Direction is determined from 對的藥品代碼 / 錯的藥品代碼:
+      pair = (code_x, code_y) where code_x ≤ code_y (sorted)
+      cnt_xy = rows where 對的藥品代碼 == code_x  (code_x was correct, code_y dispensed wrong)
+      cnt_yx = rows where 對的藥品代碼 == code_y  (code_y was correct, code_x dispensed wrong)
+      primary = whichever direction has the higher count (ties go to xy)
+      配錯次數 = primary_count / total
+    """
+    sub = sub.copy()
+
+    # Tag direction: is this row the X→Y direction?
+    # pair[0] is code_x (the lexicographically smaller code)
+    sub["_code_x"] = sub["藥品組合"].map(lambda p: p[0])
+    sub["_is_xy"] = sub["對的藥品代碼"].astype(str) == sub["_code_x"]
+
+    # Per-pair direction counts
+    cnt = (
+        sub.groupby("藥品組合")["_is_xy"]
+        .agg(["sum", "count"])
+        .rename(columns={"sum": "_cnt_xy", "count": "_total"})
+        .reset_index()
+    )
+    cnt["_cnt_xy"]     = cnt["_cnt_xy"].astype(int)
+    cnt["_cnt_yx"]     = cnt["_total"] - cnt["_cnt_xy"]
+    cnt["_primary_xy"] = cnt["_cnt_xy"] >= cnt["_cnt_yx"]
+    cnt["_primary_cnt"] = cnt[["_cnt_xy", "_cnt_yx"]].max(axis=1).astype(int)
+
+    # Drug names for each direction
+    names_xy = (
+        sub[sub["_is_xy"]]
+        .groupby("藥品組合")
+        .agg(_correct_xy=("對的藥品", "first"), _wrong_xy=("錯的藥品", "first"))
+        .reset_index()
+    )
+    names_yx = (
+        sub[~sub["_is_xy"]]
+        .groupby("藥品組合")
+        .agg(_correct_yx=("對的藥品", "first"), _wrong_yx=("錯的藥品", "first"))
+        .reset_index()
+    )
+    cnt = cnt.merge(names_xy, on="藥品組合", how="left").merge(names_yx, on="藥品組合", how="left")
+
+    # Resolve to primary-direction names
+    cnt["對的藥品"] = cnt.apply(
+        lambda r: r["_correct_xy"] if r["_primary_xy"] else r["_correct_yx"], axis=1
+    )
+    cnt["錯的藥品"] = cnt.apply(
+        lambda r: r["_wrong_xy"] if r["_primary_xy"] else r["_wrong_yx"], axis=1
+    )
+
+    # Replace the .first()-based names in base with code-determined names
+    base = base.drop(columns=["對的藥品", "錯的藥品"]).merge(
+        cnt[["藥品組合", "_primary_cnt", "對的藥品", "錯的藥品"]],
+        on="藥品組合",
+        how="left",
+    )
+    base["配錯次數"] = base.apply(
+        lambda r: f"{r['_primary_cnt']}/{r[total_col]}({r['_primary_cnt'] / r[total_col]:.1%})",
+        axis=1,
+    )
+    base = base.drop(columns=["_primary_cnt"])
+
+    # Source distribution (門診 / 住院 / 急診 from 扣庫別)
+    src = (
+        sub.groupby(["藥品組合", "扣庫別"])
+        .size()
+        .unstack(fill_value=0)
+        .reset_index()
+    )
+    for cat in ["門診", "住院", "急診"]:
+        if cat not in src.columns:
+            src[cat] = 0
+    base = base.merge(src[["藥品組合", "門診", "住院", "急診"]], on="藥品組合", how="left")
+    for cat in ["門診", "住院", "急診"]:
+        base[cat] = base[cat].fillna(0).astype(int)
+    base["錯誤來源"] = base.apply(
+        lambda r: " / ".join(
+            f"{cat} {r[cat] / r[total_col] * 100:.0f}%"
+            for cat in ["門診", "住院", "急診"]
+        ),
+        axis=1,
+    )
+    return base.drop(columns=["門診", "住院", "急診"])
+
+
 def get_top_drug_pairs_per_window(dfs_named, top_n=10):
     """各區間最常錯的藥品組合，回傳 {name: DataFrame}。"""
     results = {}
     for name, df in dfs_named.items():
-        results[name] = (
-            df.dropna(subset=["藥品組合"])
-            .groupby("藥品組合")
+        clean = df.dropna(subset=["藥品組合"]).copy()
+
+        base = (
+            clean.groupby("藥品組合")
             .agg(
                 錯誤次數=("藥品組合", "size"),
                 對的藥品=("對的藥品", "first"),
@@ -34,26 +124,33 @@ def get_top_drug_pairs_per_window(dfs_named, top_n=10):
             .sort_values("錯誤次數", ascending=False)
             .head(top_n)
         )
+
+        sub = clean[clean["藥品組合"].isin(set(base["藥品組合"]))]
+        results[name] = _add_direction_and_source(base, sub, "錯誤次數")
+
     return results
 
 
 def get_cross_window_drug_pairs(dfs_named, top_n=20):
-    """跨區間重複出現的高風險藥品組合，依出現區間數、總錯次數排序。"""
+    """跨區間重複出現的高風險藥品組合，總錯次數排序。"""
     all_df = pd.concat(
-        [df.dropna(subset=["藥品組合"]).assign(區間=name) for name, df in dfs_named.items()]
+        [df.dropna(subset=["藥品組合"]) for df in dfs_named.values()]
     )
-    return (
+
+    base = (
         all_df.groupby("藥品組合")
         .agg(
             總錯次數=("藥品組合", "size"),
-            出現區間數=("區間", "nunique"),
             對的藥品=("對的藥品", "first"),
             錯的藥品=("錯的藥品", "first"),
         )
         .reset_index()
-        .sort_values(["出現區間數", "總錯次數"], ascending=False)
+        .sort_values(["總錯次數"], ascending=False)
         .head(top_n)
     )
+
+    sub = all_df[all_df["藥品組合"].isin(set(base["藥品組合"]))]
+    return _add_direction_and_source(base, sub, "總錯次數")
 
 
 def get_new_staff_errors_per_window(dfs_named, top_n_staff=3, top_n_pairs=10):
@@ -93,9 +190,8 @@ def get_new_staff_errors_per_window(dfs_named, top_n_staff=3, top_n_pairs=10):
 
 
 def get_cross_window_new_staff_summary(new_staff_results, top_n=10):
-    """匯總新人跨區間常見錯誤，依出現區間數與總錯次數排序。"""
-    all_data = [res.copy().assign(區間=name) for name, res in new_staff_results.items()]
-    all_df = pd.concat(all_data, ignore_index=True)
+    """匯總新人跨區間常見錯誤，依總錯次數排序。"""
+    all_df = pd.concat([res.copy() for res in new_staff_results.values()], ignore_index=True)
     return (
         all_df.assign(
             藥品組合=lambda d: d[["對的藥品", "錯的藥品"]].apply(
@@ -105,12 +201,11 @@ def get_cross_window_new_staff_summary(new_staff_results, top_n=10):
         .groupby("藥品組合")
         .agg(
             總錯次數=("總錯次數", "sum"),
-            出現區間數=("區間", "nunique"),
             對的藥品=("對的藥品", "first"),
             錯的藥品=("錯的藥品", "first"),
         )
         .reset_index()
-        .sort_values(["出現區間數", "總錯次數"], ascending=False)
+        .sort_values(["總錯次數"], ascending=False)
         .head(top_n)
     )
 

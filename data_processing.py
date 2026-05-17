@@ -72,7 +72,7 @@ def preprocess_excel(file):
         else np.nan,
         axis=1,
     )
-    df = df.drop(columns=["對的藥品代碼", "錯的藥品代碼"])
+    # Keep code columns — needed for directional error counting in analysis
 
     df_ud  = df[df["扣庫別"].isin(["住院", "急診"])]
     df_opd = df[df["扣庫別"] == "門診"]

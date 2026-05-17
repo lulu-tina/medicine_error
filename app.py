@@ -200,27 +200,30 @@ with tab2:
 
     top_pairs = get_top_drug_pairs_per_window(dfs_named)
 
+    _gray = lambda _: "color: #D3D3D3"  # noqa: E731
+
     cols = st.columns(2)
     for i, (name, res) in enumerate(top_pairs.items()):
         with cols[i % 2]:
             st.markdown(f"**{name}**")
             st.dataframe(
-                res[["對的藥品", "錯的藥品", "錯誤次數"]]
-                .style.background_gradient(subset=["錯誤次數"], cmap="Reds"),
+                res[["對的藥品", "錯的藥品", "錯誤次數", "配錯次數", "錯誤來源"]]
+                .style
+                .background_gradient(subset=["錯誤次數"], cmap="Reds"),
+                # .map(_gray, subset=["配錯次數", "錯誤來源"]),
                 use_container_width=True,
                 hide_index=True,
             )
 
     st.divider()
     st.subheader("跨區間高風險藥品組合")
-    st.caption("出現區間數愈多 → 風險愈高（紅 ≥ 4 個區間、橘 3 個、黃 2 個）")
 
     cross = get_cross_window_drug_pairs(dfs_named)
     st.dataframe(
-        cross[["對的藥品", "錯的藥品", "總錯次數", "出現區間數"]]
+        cross[["對的藥品", "錯的藥品", "總錯次數", "配錯次數", "錯誤來源"]]
         .style
-        .map(_color_risk, subset=["出現區間數"])
         .background_gradient(subset=["總錯次數"], cmap="Reds"),
+        # .map(_gray, subset=["配錯次數", "錯誤來源"]),
         use_container_width=True,
         hide_index=True,
     )
@@ -248,9 +251,8 @@ with tab3:
 
     new_staff_summary = get_cross_window_new_staff_summary(new_staff)
     st.dataframe(
-        new_staff_summary[["對的藥品", "錯的藥品", "總錯次數", "出現區間數"]]
+        new_staff_summary[["對的藥品", "錯的藥品", "總錯次數"]]
         .style
-        .map(_color_risk, subset=["出現區間數"])
         .background_gradient(subset=["總錯次數"], cmap="Reds"),
         use_container_width=True,
         hide_index=True,

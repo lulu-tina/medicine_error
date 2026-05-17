@@ -79,7 +79,7 @@ def main():
     # ── 跨區間高風險藥品組合 ──────────────────────────────────────────────
     cross_pairs = get_cross_window_drug_pairs(dfs_named)
     print("\n=== 跨區間高風險藥品組合 (Top 20) ===")
-    print(cross_pairs[["對的藥品", "錯的藥品", "總錯次數", "出現區間數"]].to_string(index=False))
+    print(cross_pairs[["對的藥品", "錯的藥品", "總錯次數"]].to_string(index=False))
 
     # ── 新人（F 開頭員編）常見錯誤 ────────────────────────────────────────
     new_staff = get_new_staff_errors_per_window(dfs_named)
@@ -89,7 +89,7 @@ def main():
 
     new_staff_summary = get_cross_window_new_staff_summary(new_staff)
     print("\n=== 新人跨區間常見錯誤 (Top 10) ===")
-    print(new_staff_summary[["對的藥品", "錯的藥品", "總錯次數", "出現區間數"]].to_string(index=False))
+    print(new_staff_summary[["對的藥品", "錯的藥品", "總錯次數"]].to_string(index=False))
 
     # ── 星期分析 ──────────────────────────────────────────────────────────
     _show(plot_weekday_trend_lines(dfs_named, font_prop))
