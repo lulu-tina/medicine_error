@@ -111,21 +111,21 @@ def load_from_uploaded_files(uploaded_files):
 
 def build_quarterly_windows(df_all, end_period="2026-02"):
     """
-    從 end_period 往回，每 3 個月切一組，直到資料用盡。
-    回傳 {name: DataFrame}，key 格式為 'YYYY-MM_YYYY-MM'。
+    從 end_period 往回，每 3 個月切一組，直到視窗終點早於最早資料為止。
+    跳過中間的空視窗（資料有缺口時不中斷），回傳 {name: DataFrame}。
     """
     df = df_all.copy()
     df["年月"] = df["開藥日"].dt.to_period("M")
     end = pd.Period(end_period, freq="M")
+    data_min = df["年月"].min()   # 資料實際最早月份，作為迴圈終止基準
     dfs_named = {}
 
-    while True:
+    while end >= data_min:
         start = end - 2
         name  = f"{start.strftime('%Y-%m')}_{end.strftime('%Y-%m')}"
         temp  = df[(df["年月"] >= start) & (df["年月"] <= end)]
-        if temp.empty:
-            break
-        dfs_named[name] = temp
+        if not temp.empty:
+            dfs_named[name] = temp
         end = start - 1
 
     for name, g in dfs_named.items():
