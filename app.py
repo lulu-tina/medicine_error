@@ -6,6 +6,7 @@
     streamlit run app.py
 """
 import io
+import logging
 import os
 import warnings
 
@@ -14,6 +15,9 @@ import pandas as pd
 import streamlit as st
 
 warnings.filterwarnings("ignore")
+
+logging.basicConfig(level=logging.ERROR, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logger = logging.getLogger(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -86,15 +90,6 @@ with st.sidebar:
         help="用於「處方量分析」頁籤，通常為年度 Excel 檔",
     )
 
-    st.divider()
-
-    st.header("⚙️ 分析設定")
-    end_period = st.text_input(
-        "分析截止年月 (YYYY-MM)",
-        value="2026-02",
-        help="系統從此月份往回，每 3 個月切一組分析區間",
-    )
-
 if not error_files:
     st.info("請在左側上傳調劑錯誤資料後開始分析。")
     st.stop()
@@ -111,10 +106,15 @@ _med_files_data   = [(f.name, f.read()) for f in med_files] if med_files else []
 
 
 @st.cache_data(show_spinner="載入並前處理調劑錯誤資料中…")
-def _load_error(files_data, end_period):
-    df_all, df_ud_all, df_opd_all = load_from_uploaded_files(files_data)
-    dfs_named = build_quarterly_windows(df_all, end_period=end_period)
-    return df_all, df_ud_all, df_opd_all, dfs_named
+def _load_raw(files_data):
+    """讀取原始調劑錯誤資料，不建立季度視窗（可獨立快取）。"""
+    return load_from_uploaded_files(files_data)
+
+
+@st.cache_data(show_spinner="建立分析時間區間中…")
+def _build_windows(df_all, end_period):
+    """依 end_period 切割季度視窗（獨立快取，end_period 改變時不重新讀檔）。"""
+    return build_quarterly_windows(df_all, end_period=end_period)
 
 
 @st.cache_data(show_spinner="載入處方量資料中…")
@@ -123,18 +123,42 @@ def _load_medication(files_data, df_opd_all):
     return build_opd_error_rate(df_opd_all, medication_df)
 
 
+# ── Step 1：讀取原始資料 ──────────────────────────────────────────────────────
 try:
-    df_all, df_ud_all, df_opd_all, dfs_named = _load_error(_error_files_data, end_period)
+    df_all, df_ud_all, df_opd_all = _load_raw(_error_files_data)
 except Exception as e:
     st.error(f"資料載入失敗：{e}")
     st.stop()
 
 date_min = df_all["開藥日"].min().date()
 date_max = df_all["開藥日"].max().date()
+
+# ── Step 2：依資料自動推算截止年月，掛回 sidebar 供使用者確認或覆寫 ──────────────
+_auto_end = df_all["開藥日"].max().to_period("M").strftime("%Y-%m")
+
+with st.sidebar:
+    st.divider()
+    st.header("⚙️ 分析設定")
+    end_period = st.text_input(
+        "分析截止年月 (YYYY-MM)",
+        value=_auto_end,
+        help=f"已依上傳資料自動偵測為 {_auto_end}，如需分析至不同區間可手動修改",
+    )
+
+# ── Step 3：切割季度視窗 ──────────────────────────────────────────────────────
+dfs_named = _build_windows(df_all, end_period)
+
 st.success(
     f"✅ 已載入 **{len(error_files)}** 個檔案，共 **{len(df_all):,}** 筆記錄，"
-    f"日期範圍：**{date_min}** ～ **{date_max}**"
+    f"日期範圍：**{date_min}** ～ **{date_max}**　｜　"
+    f"分析截止：**{end_period}**，共切出 **{len(dfs_named)}** 個區間"
 )
+
+if not dfs_named:
+    st.warning(
+        f"⚠️ 找不到任何 3 個月分析區間（資料最晚至 {date_max}，截止設定為 {end_period}）。"
+        "請確認「分析截止年月」設定是否正確。"
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -196,115 +220,161 @@ with tab1:
 
 # ── Tab 2：藥品組合 ───────────────────────────────────────────────────────────
 with tab2:
-    st.subheader("各區間最常錯的藥品組合")
+    try:
+        st.subheader("各區間最常錯的藥品組合")
 
-    top_pairs = get_top_drug_pairs_per_window(dfs_named)
+        top_pairs = get_top_drug_pairs_per_window(dfs_named)
 
-    _gray = lambda _: "color: #D3D3D3"  # noqa: E731
+        _TOP_COLS  = ["對的藥品", "錯的藥品", "錯誤次數", "配錯次數", "錯誤來源"]
+        _CROSS_COLS = ["對的藥品", "錯的藥品", "總錯次數", "配錯次數", "錯誤來源"]
 
-    cols = st.columns(2)
-    for i, (name, res) in enumerate(top_pairs.items()):
-        with cols[i % 2]:
-            st.markdown(f"**{name}**")
+        cols = st.columns(2)
+        for i, (name, res) in enumerate(top_pairs.items()):
+            with cols[i % 2]:
+                st.markdown(f"**{name}**")
+                if not res.empty and all(c in res.columns for c in _TOP_COLS):
+                    st.dataframe(
+                        res[_TOP_COLS]
+                        .style
+                        .background_gradient(subset=["錯誤次數"], cmap="Reds"),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                else:
+                    st.warning(f"工作表【{name}】格式不符或無資料，已自動跳過處理。")
+
+        st.divider()
+        st.subheader("跨區間高風險藥品組合")
+
+        cross = get_cross_window_drug_pairs(dfs_named)
+        if not cross.empty and all(c in cross.columns for c in _CROSS_COLS):
             st.dataframe(
-                res[["對的藥品", "錯的藥品", "錯誤次數", "配錯次數", "錯誤來源"]]
+                cross[_CROSS_COLS]
                 .style
-                .background_gradient(subset=["錯誤次數"], cmap="Reds"),
-                # .map(_gray, subset=["配錯次數", "錯誤來源"]),
+                .background_gradient(subset=["總錯次數"], cmap="Reds"),
                 use_container_width=True,
                 hide_index=True,
             )
+        else:
+            st.info("暫無跨區間高風險藥品組合資料（可能所有區間均缺少必要欄位）。")
 
-    st.divider()
-    st.subheader("跨區間高風險藥品組合")
-
-    cross = get_cross_window_drug_pairs(dfs_named)
-    st.dataframe(
-        cross[["對的藥品", "錯的藥品", "總錯次數", "配錯次數", "錯誤來源"]]
-        .style
-        .background_gradient(subset=["總錯次數"], cmap="Reds"),
-        # .map(_gray, subset=["配錯次數", "錯誤來源"]),
-        use_container_width=True,
-        hide_index=True,
-    )
+    except Exception as e:
+        logger.error("Tab 2 (藥品組合) 處理失敗：%s", e, exc_info=True)
+        st.warning("工作表【藥品組合】格式不符或無資料，已自動跳過處理。")
 
 
 # ── Tab 3：新人錯誤 ───────────────────────────────────────────────────────────
 with tab3:
-    st.subheader("新人（員編最新）常見錯誤")
-    st.caption("調劑人員代碼以 F 開頭，取數字最大的前 3 位新人")
+    try:
+        st.subheader("新人（員編最新）常見錯誤")
+        st.caption("調劑人員代碼以 F 開頭，取數字最大的前 3 位新人")
 
-    new_staff = get_new_staff_errors_per_window(dfs_named)
+        new_staff = get_new_staff_errors_per_window(dfs_named)
 
-    cols = st.columns(2)
-    for i, (name, res) in enumerate(new_staff.items()):
-        with cols[i % 2]:
-            st.markdown(f"**{name}**")
+        cols = st.columns(2)
+        for i, (name, res) in enumerate(new_staff.items()):
+            with cols[i % 2]:
+                st.markdown(f"**{name}**")
+                if not res.empty and "總錯次數" in res.columns:
+                    st.dataframe(
+                        res.style.background_gradient(subset=["總錯次數"], cmap="Reds"),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                else:
+                    st.warning(f"工作表【{name}】格式不符或無資料，已自動跳過處理。")
+
+        st.divider()
+        st.subheader("新人跨區間常見錯誤彙整")
+
+        _SUMMARY_COLS = ["對的藥品", "錯的藥品", "總錯次數"]
+        new_staff_summary = get_cross_window_new_staff_summary(new_staff)
+        if not new_staff_summary.empty and all(c in new_staff_summary.columns for c in _SUMMARY_COLS):
             st.dataframe(
-                res.style.background_gradient(subset=["總錯次數"], cmap="Reds"),
+                new_staff_summary[_SUMMARY_COLS]
+                .style
+                .background_gradient(subset=["總錯次數"], cmap="Reds"),
                 use_container_width=True,
                 hide_index=True,
             )
+        else:
+            st.info("暫無新人跨區間錯誤彙整資料。")
 
-    st.divider()
-    st.subheader("新人跨區間常見錯誤彙整")
-
-    new_staff_summary = get_cross_window_new_staff_summary(new_staff)
-    st.dataframe(
-        new_staff_summary[["對的藥品", "錯的藥品", "總錯次數"]]
-        .style
-        .background_gradient(subset=["總錯次數"], cmap="Reds"),
-        use_container_width=True,
-        hide_index=True,
-    )
+    except Exception as e:
+        logger.error("Tab 3 (新人錯誤) 處理失敗：%s", e, exc_info=True)
+        st.warning("工作表【新人錯誤】格式不符或無資料，已自動跳過處理。")
 
 
 # ── Tab 4：星期分析 ───────────────────────────────────────────────────────────
 with tab4:
-    trend_df, heatmap_df = calc_weekday_source_trend(dfs_named)
+    try:
+        if not dfs_named:
+            st.info("目前無可分析的時間區間，請確認分析截止年月是否與資料日期相符。")
+        else:
+            trend_df, heatmap_df = calc_weekday_source_trend(dfs_named)
 
-    st.subheader("各區間星期錯誤趨勢")
-    c1, c2 = st.columns(2)
-    with c1:
-        st.caption("折線圖（各區間疊加）")
-        _show(plot_weekday_trend_lines(dfs_named, font_prop))
-    with c2:
-        st.caption("熱圖（區間 × 星期）")
-        _show(plot_weekday_heatmap(dfs_named, font_prop))
+            st.subheader("各區間星期錯誤趨勢")
+            c1, c2 = st.columns(2)
+            with c1:
+                st.caption("折線圖（各區間疊加）")
+                _show(plot_weekday_trend_lines(dfs_named, font_prop))
+            with c2:
+                st.caption("熱圖（區間 × 星期）")
+                _show(plot_weekday_heatmap(dfs_named, font_prop))
 
-    st.divider()
-    st.subheader("各調劑來源 × 星期的錯誤比例趨勢")
-    st.caption("折線圖 — 每個調劑來源一張圖")
-    _show_grid(plot_weekday_source_trend_lines(trend_df, font_prop), ncols=2)
+            if not trend_df.empty:
+                st.divider()
+                st.subheader("各調劑來源 × 星期的錯誤比例趨勢")
+                st.caption("折線圖 — 每個調劑來源一張圖")
+                _show_grid(plot_weekday_source_trend_lines(trend_df, font_prop), ncols=2)
 
-    st.divider()
-    st.subheader("各調劑來源 × 星期的錯誤比例熱圖")
-    st.caption("熱圖 — 星期（列）× 區間（欄）")
-    _show_grid(plot_weekday_source_heatmaps(trend_df, font_prop), ncols=2)
+                st.divider()
+                st.subheader("各調劑來源 × 星期的錯誤比例熱圖")
+                st.caption("熱圖 — 星期（列）× 區間（欄）")
+                _show_grid(plot_weekday_source_heatmaps(trend_df, font_prop), ncols=2)
 
-    st.divider()
-    st.subheader("調劑來源別趨勢對比（分面折線圖）")
-    _show(plot_weekday_source_facetgrid(heatmap_df, font_prop))
+            if not heatmap_df.empty:
+                st.divider()
+                st.subheader("調劑來源別趨勢對比（分面折線圖）")
+                _show(plot_weekday_source_facetgrid(heatmap_df, font_prop))
+
+    except Exception as e:
+        logger.error("Tab 4 (星期分析) 處理失敗：%s", e, exc_info=True)
+        st.warning("工作表【星期分析】格式不符或無資料，已自動跳過處理。")
 
 
 # ── Tab 5：錯誤原因 ───────────────────────────────────────────────────────────
 with tab5:
-    st.subheader("各區間錯誤原因比例")
+    try:
+        if not dfs_named:
+            st.info("目前無可分析的時間區間，請確認分析截止年月是否與資料日期相符。")
+        else:
+            st.subheader("各區間錯誤原因比例")
 
-    st.caption("圓餅圖（< 5% 的原因合併為「其他」）")
-    _show_grid(plot_error_reason_pies(dfs_named, font_prop), ncols=2)
+            pie_figs = plot_error_reason_pies(dfs_named, font_prop)
+            if pie_figs:
+                st.caption("圓餅圖（< 5% 的原因合併為「其他」）")
+                _show_grid(pie_figs, ncols=2)
+            else:
+                st.info("暫無錯誤原因圓餅圖資料。")
 
-    st.divider()
-    st.subheader("錯誤原因比例趨勢")
+            st.divider()
+            st.subheader("錯誤原因比例趨勢")
 
-    error_reason_df = calc_error_reason_trend(dfs_named)
-    _show(plot_error_reason_trend(error_reason_df, font_prop))
+            error_reason_df = calc_error_reason_trend(dfs_named)
+            if not error_reason_df.empty:
+                _show(plot_error_reason_trend(error_reason_df, font_prop))
+                with st.expander("📋 數據明細（%）"):
+                    st.dataframe(
+                        error_reason_df.style.background_gradient(cmap="YlOrRd", axis=None),
+                        use_container_width=True,
+                    )
+            else:
+                st.info("暫無錯誤原因趨勢資料。")
 
-    with st.expander("📋 數據明細（%）"):
-        st.dataframe(
-            error_reason_df.style.background_gradient(cmap="YlOrRd", axis=None),
-            use_container_width=True,
-        )
+    except Exception as e:
+        logger.error("Tab 5 (錯誤原因) 處理失敗：%s", e, exc_info=True)
+        st.warning("工作表【錯誤原因】格式不符或無資料，已自動跳過處理。")
 
 
 # ── Tab 6：處方量分析 ─────────────────────────────────────────────────────────

@@ -2,8 +2,12 @@
 """
 調劑錯誤分析 — 統計分析函式
 """
+import logging
+
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 WEEKDAY_ORDER = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
 SOURCES = ["藥車", "住院線上", "急診", "門診"]
@@ -107,35 +111,85 @@ def _add_direction_and_source(base, sub, total_col):
     return base.drop(columns=["門診", "住院", "急診"])
 
 
+_TOP_PAIR_COLS = ["對的藥品", "錯的藥品", "錯誤次數", "配錯次數", "錯誤來源"]
+_CROSS_PAIR_COLS = ["對的藥品", "錯的藥品", "總錯次數", "配錯次數", "錯誤來源"]
+_STAFF_COLS = ["對的藥品", "錯的藥品", "總錯次數", "新人代碼", "新人姓名"]
+_STAFF_SUMMARY_COLS = ["對的藥品", "錯的藥品", "總錯次數"]
+_PAIR_AGG_COLS = ["藥品組合", "對的藥品", "錯的藥品"]
+
+
 def get_top_drug_pairs_per_window(dfs_named, top_n=10):
-    """各區間最常錯的藥品組合，回傳 {name: DataFrame}。"""
+    """各區間最常錯的藥品組合，回傳 {name: DataFrame}。
+    若某區間缺少必要欄位或無資料，該區間回傳空 DataFrame，其他區間不受影響。
+    """
     results = {}
     for name, df in dfs_named.items():
-        clean = df.dropna(subset=["藥品組合"]).copy()
+        try:
+            if "藥品組合" not in df.columns:
+                logger.error("區間 %s 缺少「藥品組合」欄位，跳過", name)
+                results[name] = pd.DataFrame(columns=_TOP_PAIR_COLS)
+                continue
 
-        base = (
-            clean.groupby("藥品組合")
-            .agg(
-                錯誤次數=("藥品組合", "size"),
-                對的藥品=("對的藥品", "first"),
-                錯的藥品=("錯的藥品", "first"),
+            clean = df.dropna(subset=["藥品組合"]).copy()
+            if clean.empty:
+                results[name] = pd.DataFrame(columns=_TOP_PAIR_COLS)
+                continue
+
+            if not all(c in clean.columns for c in _PAIR_AGG_COLS):
+                logger.error("區間 %s 缺少必要藥品欄位，跳過", name)
+                results[name] = pd.DataFrame(columns=_TOP_PAIR_COLS)
+                continue
+
+            base = (
+                clean.groupby("藥品組合")
+                .agg(
+                    錯誤次數=("藥品組合", "size"),
+                    對的藥品=("對的藥品", "first"),
+                    錯的藥品=("錯的藥品", "first"),
+                )
+                .reset_index()
+                .sort_values("錯誤次數", ascending=False)
+                .head(top_n)
             )
-            .reset_index()
-            .sort_values("錯誤次數", ascending=False)
-            .head(top_n)
-        )
 
-        sub = clean[clean["藥品組合"].isin(set(base["藥品組合"]))]
-        results[name] = _add_direction_and_source(base, sub, "錯誤次數")
+            sub = clean[clean["藥品組合"].isin(set(base["藥品組合"]))]
+            results[name] = _add_direction_and_source(base, sub, "錯誤次數")
+        except Exception as e:
+            logger.error("區間 %s 藥品組合處理失敗：%s", name, e, exc_info=True)
+            results[name] = pd.DataFrame(columns=_TOP_PAIR_COLS)
 
     return results
 
 
 def get_cross_window_drug_pairs(dfs_named, top_n=20):
-    """跨區間重複出現的高風險藥品組合，總錯次數排序。"""
-    all_df = pd.concat(
-        [df.dropna(subset=["藥品組合"]) for df in dfs_named.values()]
-    )
+    """跨區間重複出現的高風險藥品組合，總錯次數排序。
+    若所有區間均缺少「藥品組合」欄位或無資料，回傳帶正確欄位的空 DataFrame。
+    """
+    _empty = pd.DataFrame(columns=_CROSS_PAIR_COLS)
+
+    if not dfs_named:
+        return _empty
+
+    valid_dfs = []
+    for name, df in dfs_named.items():
+        if "藥品組合" not in df.columns:
+            logger.error("跨區間彙總：區間 %s 缺少「藥品組合」欄位，略過", name)
+            continue
+        sub = df.dropna(subset=["藥品組合"])
+        if not sub.empty:
+            valid_dfs.append(sub)
+
+    if not valid_dfs:
+        logger.error("跨區間彙總：所有區間均無有效藥品組合資料，回傳空結果")
+        return _empty
+
+    all_df = pd.concat(valid_dfs, ignore_index=True)
+    if all_df.empty:
+        return _empty
+
+    if not all(c in all_df.columns for c in _PAIR_AGG_COLS):
+        logger.error("跨區間彙總：缺少必要欄位，回傳空結果")
+        return _empty
 
     base = (
         all_df.groupby("藥品組合")
@@ -153,45 +207,84 @@ def get_cross_window_drug_pairs(dfs_named, top_n=20):
     return _add_direction_and_source(base, sub, "總錯次數")
 
 
+_NEW_STAFF_REQUIRED = ["調劑人員代碼", "調劑人員", "藥品組合", "對的藥品", "錯的藥品"]
+
+
 def get_new_staff_errors_per_window(dfs_named, top_n_staff=3, top_n_pairs=10):
     """
     各區間員編最新的新人（調劑人員代碼以 F 開頭，數字最大者最新）的常見錯誤。
     回傳 {name: DataFrame}，含新人代碼與姓名欄位。
+    若某區間缺少必要欄位，回傳空 DataFrame，不影響其他區間。
     """
     results = {}
     for name, df in dfs_named.items():
-        df_new = df[df["調劑人員代碼"].str.startswith("F", na=False)].copy()
-        df_new["人員編號"] = df_new["調劑人員代碼"].str[1:].astype(int)
+        try:
+            missing = [c for c in _NEW_STAFF_REQUIRED if c not in df.columns]
+            if missing:
+                logger.error("區間 %s 新人分析缺少欄位 %s，跳過", name, missing)
+                results[name] = pd.DataFrame(columns=_STAFF_COLS)
+                continue
 
-        top_staff = (
-            df_new.sort_values("人員編號", ascending=False)
-            .drop_duplicates(subset=["調劑人員代碼"])
-            .head(top_n_staff)
-        )
-        top_codes = top_staff["調劑人員代碼"]
-        top_names = top_staff["調劑人員"]
+            df_new = df[df["調劑人員代碼"].str.startswith("F", na=False)].copy()
+            if df_new.empty:
+                results[name] = pd.DataFrame(columns=_STAFF_COLS)
+                continue
 
-        df_clean = df_new[df_new["調劑人員代碼"].isin(top_codes)].dropna(subset=["藥品組合"])
-        result = (
-            df_clean.groupby("藥品組合")
-            .agg(
-                總錯次數=("藥品組合", "size"),
-                對的藥品=("對的藥品", "first"),
-                錯的藥品=("錯的藥品", "first"),
+            df_new["人員編號"] = df_new["調劑人員代碼"].str[1:].astype(int)
+            top_staff = (
+                df_new.sort_values("人員編號", ascending=False)
+                .drop_duplicates(subset=["調劑人員代碼"])
+                .head(top_n_staff)
             )
-            .reset_index()
-            .sort_values("總錯次數", ascending=False)
-            .head(top_n_pairs)
-        )
-        result["新人代碼"] = ", ".join(top_codes.astype(str))
-        result["新人姓名"] = ", ".join(top_names.astype(str))
-        results[name] = result[["對的藥品", "錯的藥品", "總錯次數", "新人代碼", "新人姓名"]]
+            top_codes = top_staff["調劑人員代碼"]
+            top_names = top_staff["調劑人員"]
+
+            df_clean = df_new[df_new["調劑人員代碼"].isin(top_codes)].dropna(subset=["藥品組合"])
+            if df_clean.empty:
+                results[name] = pd.DataFrame(columns=_STAFF_COLS)
+                continue
+
+            result = (
+                df_clean.groupby("藥品組合")
+                .agg(
+                    總錯次數=("藥品組合", "size"),
+                    對的藥品=("對的藥品", "first"),
+                    錯的藥品=("錯的藥品", "first"),
+                )
+                .reset_index()
+                .sort_values("總錯次數", ascending=False)
+                .head(top_n_pairs)
+            )
+            result["新人代碼"] = ", ".join(top_codes.astype(str))
+            result["新人姓名"] = ", ".join(top_names.astype(str))
+            results[name] = result[_STAFF_COLS]
+        except Exception as e:
+            logger.error("區間 %s 新人錯誤處理失敗：%s", name, e, exc_info=True)
+            results[name] = pd.DataFrame(columns=_STAFF_COLS)
+
     return results
 
 
 def get_cross_window_new_staff_summary(new_staff_results, top_n=10):
-    """匯總新人跨區間常見錯誤，依總錯次數排序。"""
-    all_df = pd.concat([res.copy() for res in new_staff_results.values()], ignore_index=True)
+    """匯總新人跨區間常見錯誤，依總錯次數排序。
+    若輸入為空或所有區間均無資料，回傳帶正確欄位的空 DataFrame。
+    """
+    _empty = pd.DataFrame(columns=_STAFF_SUMMARY_COLS)
+    if not new_staff_results:
+        return _empty
+
+    valid = [res for res in new_staff_results.values() if not res.empty]
+    if not valid:
+        return _empty
+
+    all_df = pd.concat(valid, ignore_index=True)
+    if all_df.empty:
+        return _empty
+
+    if not all(c in all_df.columns for c in _STAFF_SUMMARY_COLS):
+        logger.error("新人彙總：缺少必要欄位，回傳空結果")
+        return _empty
+
     return (
         all_df.assign(
             藥品組合=lambda d: d[["對的藥品", "錯的藥品"]].apply(
@@ -218,9 +311,18 @@ def calc_weekday_source_trend(dfs_named, min_sample=3):
     回傳:
         trend_df   — 長表（用於折線圖），含「星期」「區間」及各來源比例欄
         heatmap_df — 長表（用於熱圖），比例以分數表示
+    若 dfs_named 為空或缺少必要欄位，回傳兩個空 DataFrame。
     """
+    _empty = pd.DataFrame(), pd.DataFrame()
+    if not dfs_named:
+        logger.error("calc_weekday_source_trend：dfs_named 為空，跳過計算")
+        return _empty
+
     trend_rows = []
     for name, df in dfs_named.items():
+        if "星期" not in df.columns or "調劑來源" not in df.columns:
+            logger.error("區間 %s 缺少「星期」或「調劑來源」欄位，跳過", name)
+            continue
         temp_count = df.groupby(["星期", "調劑來源"]).size().unstack(fill_value=0)
         temp_ratio = temp_count.div(temp_count.sum(axis=1), axis=0)
         temp_ratio["總數"] = temp_count.sum(axis=1)
@@ -230,6 +332,9 @@ def calc_weekday_source_trend(dfs_named, min_sample=3):
                 temp_ratio.loc[temp_ratio["總數"] < min_sample, src] = np.nan
         trend_rows.append(temp_ratio.reset_index())
 
+    if not trend_rows:
+        return _empty
+
     trend_df = pd.concat(trend_rows, ignore_index=True)
     trend_df["星期"] = pd.Categorical(trend_df["星期"], categories=WEEKDAY_ORDER, ordered=True)
     trend_df["_sort"] = pd.to_datetime(trend_df["區間"].str[:7])
@@ -237,12 +342,14 @@ def calc_weekday_source_trend(dfs_named, min_sample=3):
 
     heatmap_rows = []
     for name, df in dfs_named.items():
+        if "星期" not in df.columns or "調劑來源" not in df.columns:
+            continue
         temp_count = df.groupby(["星期", "調劑來源"]).size().unstack(fill_value=0)
         temp_count = temp_count.where(temp_count >= min_sample)
         temp_ratio = temp_count.div(temp_count.sum(axis=1), axis=0)
         temp_ratio["區間"] = name
         heatmap_rows.append(temp_ratio.reset_index())
-    heatmap_df = pd.concat(heatmap_rows, ignore_index=True)
+    heatmap_df = pd.concat(heatmap_rows, ignore_index=True) if heatmap_rows else pd.DataFrame()
 
     return trend_df, heatmap_df
 
@@ -251,12 +358,24 @@ def calc_error_reason_trend(dfs_named):
     """
     計算各區間錯誤原因佔比，回傳百分比 DataFrame。
     行 = 區間（依時間排序），列 = 各錯誤原因。
+    若 dfs_named 為空或缺少「錯誤原因」欄位，回傳空 DataFrame。
     """
+    if not dfs_named:
+        logger.error("calc_error_reason_trend：dfs_named 為空，跳過計算")
+        return pd.DataFrame()
+
     all_tables = []
     for name, df in dfs_named.items():
+        if "錯誤原因" not in df.columns:
+            logger.error("區間 %s 缺少「錯誤原因」欄位，跳過", name)
+            continue
         table = df.dropna(subset=["錯誤原因"])["錯誤原因"].value_counts(normalize=True)
         table.name = name
         all_tables.append(table)
+
+    if not all_tables:
+        return pd.DataFrame()
+
     final = pd.concat(all_tables, axis=1).T.fillna(0) * 100
     final["_sort"] = pd.to_datetime(final.index.str[:7])
     return final.sort_values("_sort").drop(columns="_sort")
