@@ -26,3 +26,7 @@ content/
 # Env
 .env
 .env.*
+
+# Claude Code internal memory & logs
+.claude/
+streamlit_log.txt
