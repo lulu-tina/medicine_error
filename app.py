@@ -13,6 +13,7 @@ import warnings
 import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
+from matplotlib.ticker import MaxNLocator
 
 warnings.filterwarnings("ignore")
 
@@ -191,13 +192,14 @@ def _color_risk(val):
 # 頁籤
 # ─────────────────────────────────────────────────────────────────────────────
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
     "📈 月趨勢",
     "💊 藥品組合",
     "👤 新人錯誤",
     "📅 星期分析",
     "❗ 錯誤原因",
     "📊 處方量分析",
+    "🔍 藥品搜尋",
 ])
 
 
@@ -429,6 +431,252 @@ with tab6:
                 file_name="prescription.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
+
+
+# ── Tab 7：藥品搜尋 ───────────────────────────────────────────────────────────
+with tab7:
+    st.subheader("動態搜尋藥品配錯橫條圖")
+
+    # ── 欄位名稱設定（依實際資料欄位名稱修改以下四個變數）────────────────────
+    right_drug_name = "對的藥品"       # 對的藥品「名稱」欄位
+    right_drug_code = "對的藥品代碼"   # 對的藥品「代碼」欄位
+    wrong_drug_name = "錯的藥品"       # 錯的藥品「名稱」欄位
+    wrong_drug_code = "錯的藥品代碼"   # 錯的藥品「代碼」欄位
+    # ─────────────────────────────────────────────────────────────────────────
+
+    # 每個藥品代碼只保留一個代表名稱，避免同代碼多名稱在選單中重複出現
+    _right_dedup = (
+        df_all[[right_drug_code, right_drug_name]].dropna()
+        .drop_duplicates(subset=[right_drug_code])
+        .set_index(right_drug_code)[right_drug_name].astype(str)
+    )
+    _wrong_dedup = (
+        df_all[[wrong_drug_code, wrong_drug_name]].dropna()
+        .drop_duplicates(subset=[wrong_drug_code])
+        .set_index(wrong_drug_code)[wrong_drug_name].astype(str)
+    )
+    # 對的藥品名稱優先；若同代碼在兩欄都有名稱，取對的藥品那一筆
+    _code_to_display = {**_wrong_dedup.to_dict(), **_right_dedup.to_dict()}
+    _all_drug_names = sorted(set(_code_to_display.values()))
+
+    # 搜尋介面（包在 st.form 內：選取下拉選單時不會觸發整頁 rerun，
+    # 只有按下「搜尋」送出表單時才會真正執行 filter/groupby）
+    with st.form(key="drug_search_form"):
+        _selected_drug = st.selectbox(
+            "選擇藥品名稱（可直接輸入文字模糊篩選）",
+            options=_all_drug_names,
+            index=None,
+            placeholder="例如：Aspirin...",
+            help="點選後直接打字可逐步篩選藥品名稱",
+        )
+        _search_clicked = st.form_submit_button("🔍 搜尋")
+
+    if _search_clicked:
+        if not _selected_drug:
+            st.warning("請先從下拉選單選擇一個藥品名稱。")
+        else:
+            # 找出選取藥品對應的藥品代碼（先從對的藥品找，再從錯的藥品找）
+            _code_from_right = df_all.loc[
+                df_all[right_drug_name] == _selected_drug, right_drug_code
+            ].dropna()
+            _code_from_wrong = df_all.loc[
+                df_all[wrong_drug_name] == _selected_drug, wrong_drug_code
+            ].dropna()
+            _target_code_series = pd.concat([_code_from_right, _code_from_wrong])
+
+            if _target_code_series.empty:
+                st.warning(f"找不到藥品「{_selected_drug}」的對應代碼，請確認資料欄位設定。")
+            else:
+                target_code = str(_target_code_series.iloc[0])
+                _selected_display = f"{_selected_drug} ({target_code})"
+                st.info(f"搜尋藥品：**{_selected_display}**")
+
+                # ── 別的藥品 → 選取的藥 ─────────────────────────────────────
+                # 條件：錯的藥品代碼 == target_code
+                # 統計：各「對的藥品代碼」發生次數（由大到小）
+                _df_to = df_all[df_all[wrong_drug_code].astype(str) == target_code]
+                _to_counts = (
+                    _df_to.groupby(right_drug_code)
+                    .size()
+                    .reset_index(name="次數")
+                    .sort_values("次數", ascending=False)
+                )
+                # 合入對的藥品名稱（代碼對應多個名稱時取第一筆）
+                _name_map_right = (
+                    df_all[[right_drug_code, right_drug_name]]
+                    .dropna(subset=[right_drug_code])
+                    .drop_duplicates(subset=[right_drug_code])
+                )
+                _to_counts = _to_counts.merge(_name_map_right, on=right_drug_code, how="left")
+                _to_counts["顯示名稱"] = (
+                    _to_counts[right_drug_name]
+                    .fillna(_to_counts[right_drug_code].astype(str))
+                )
+                # 「別的藥品→選取的藥」的總和（獨立計算）
+                total_to_target = int(_to_counts["次數"].sum())
+
+                # ── 選取的藥 → 別的藥品 ─────────────────────────────────────
+                # 條件：對的藥品代碼 == target_code
+                # 統計：各「錯的藥品代碼」發生次數（由大到小）
+                _df_from = df_all[df_all[right_drug_code].astype(str) == target_code]
+                _from_counts = (
+                    _df_from.groupby(wrong_drug_code)
+                    .size()
+                    .reset_index(name="次數")
+                    .sort_values("次數", ascending=False)
+                )
+                # 合入錯的藥品名稱（代碼對應多個名稱時取第一筆）
+                _name_map_wrong = (
+                    df_all[[wrong_drug_code, wrong_drug_name]]
+                    .dropna(subset=[wrong_drug_code])
+                    .drop_duplicates(subset=[wrong_drug_code])
+                )
+                _from_counts = _from_counts.merge(_name_map_wrong, on=wrong_drug_code, how="left")
+                _from_counts["顯示名稱"] = (
+                    _from_counts[wrong_drug_name]
+                    .fillna(_from_counts[wrong_drug_code].astype(str))
+                )
+                # 「選取的藥→別的藥品」的總和（獨立計算）
+                total_from_target = int(_from_counts["次數"].sum())
+
+                # ── 摘要統計（兩個總和分別顯示）──────────────────────────────
+                st.divider()
+                _m1, _m2 = st.columns(2)
+                with _m1:
+                    st.metric(
+                        f"別的藥品 → {_selected_display} 總次數",
+                        f"{total_to_target} 次",
+                    )
+                with _m2:
+                    st.metric(
+                        f"{_selected_display} → 別的藥品 總次數",
+                        f"{total_from_target} 次",
+                    )
+
+                # ── 橫條圖繪製函式（區域內定義，使用已載入的 font_prop）────────
+                _BAR_H    = 0.50   # 每根 bar 的厚度（data 單位）
+                _SLOT_H   = 0.80   # 每個 bar slot 佔的 data 單位（含名稱標籤空間）
+                _IN_PER_SLOT = 0.72  # 每個 slot 對應的圖高（英寸）
+
+                def _plot_drug_hbar(counts_df, title, bar_color,
+                                    top_n=15, xlim_max=None, fig_n_bars=None):
+                    if counts_df.empty:
+                        return None
+                    _top = counts_df.head(top_n)
+                    n = len(_top)
+                    # fig_n_bars：左右兩圖共用相同 slot 數 → bar 厚度一致
+                    _n_slots = fig_n_bars if (fig_n_bars and fig_n_bars >= n) else n
+                    _fig_h = max(4.0, _n_slots * _IN_PER_SLOT + 1.5)
+
+                    _fig, _ax = plt.subplots(figsize=(8, _fig_h))
+
+                    # y 座標：最大值置頂，由上往下排列
+                    _y_pos = [_n_slots - 1 - i for i in range(n)]
+
+                    _bars = _ax.barh(_y_pos, _top["次數"].values,
+                                     height=_BAR_H, color=bar_color)
+
+                    # 次數標籤（bar 右端）
+                    _ax.bar_label(_bars, padding=3, fontproperties=font_prop)
+
+                    # 藥品名稱：顯示在 bar 左上角（bar 頂邊上方一點點）
+                    for _y, _name in zip(_y_pos, _top["顯示名稱"].values):
+                        _ax.text(
+                            0.0, _y + _BAR_H / 2 + 0.04,
+                            str(_name),
+                            ha="left", va="bottom",
+                            fontproperties=font_prop,
+                            fontsize=9,
+                            clip_on=False,
+                        )
+
+                    # 隱藏 Y 軸刻度與左、上、右邊框
+                    _ax.set_yticks([])
+                    for _spine in ("left", "top", "right"):
+                        _ax.spines[_spine].set_visible(False)
+
+                    _ax.set_xlabel("次數", fontproperties=font_prop)
+                    _ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+                    if xlim_max:
+                        _ax.set_xlim(0, xlim_max * 1.15)
+
+                    # y 範圍：頂端多留空間給名稱文字
+                    _ax.set_ylim(-0.5, _n_slots - 1 + _BAR_H / 2 + 0.5)
+
+                    _ax.set_title(title, fontproperties=font_prop, fontsize=12, pad=10)
+                    for _lbl in _ax.get_xticklabels():
+                        _lbl.set_fontproperties(font_prop)
+                    _fig.tight_layout()
+                    return _fig
+
+                # 共用 x 軸上限（兩圖刻度一致）
+                _shared_xlim_max = max(
+                    _to_counts["次數"].head(15).max() if not _to_counts.empty else 0,
+                    _from_counts["次數"].head(15).max() if not _from_counts.empty else 0,
+                )
+                # 共用 slot 數（兩圖 bar 厚度一致）
+                _shared_n_bars = max(
+                    len(_to_counts.head(15)) if not _to_counts.empty else 0,
+                    len(_from_counts.head(15)) if not _from_counts.empty else 0,
+                )
+
+                # ── 橫條圖 + 明細表格 ─────────────────────────────────────────
+                st.divider()
+                _c1, _c2 = st.columns(2)
+
+                with _c1:
+                    if not _to_counts.empty:
+                        _fig_to = _plot_drug_hbar(
+                            _to_counts,
+                            f"哪些藥被配成 {_selected_display}",
+                            "#e74c3c",
+                            xlim_max=_shared_xlim_max,
+                            fig_n_bars=_shared_n_bars,
+                        )
+                        if _fig_to:
+                            _show(_fig_to)
+                        with st.expander("📋 數據明細"):
+                            st.dataframe(
+                                _to_counts[[right_drug_code, "顯示名稱", "次數"]]
+                                .rename(columns={right_drug_code: "代碼", "顯示名稱": "藥品名稱"})
+                                .assign(
+                                    百分比=lambda d: (
+                                        d["次數"] / total_to_target * 100
+                                        if total_to_target > 0 else 0
+                                    ).map("{:.1f}%".format)
+                                ),
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+                    else:
+                        st.info(f"無資料：沒有其他藥品被配成 {_selected_display}。")
+
+                with _c2:
+                    if not _from_counts.empty:
+                        _fig_from = _plot_drug_hbar(
+                            _from_counts,
+                            f"{_selected_display} 被配成哪些藥",
+                            "#3498db",
+                            xlim_max=_shared_xlim_max,
+                            fig_n_bars=_shared_n_bars,
+                        )
+                        if _fig_from:
+                            _show(_fig_from)
+                        with st.expander("📋 數據明細"):
+                            st.dataframe(
+                                _from_counts[[wrong_drug_code, "顯示名稱", "次數"]]
+                                .rename(columns={wrong_drug_code: "代碼", "顯示名稱": "藥品名稱"})
+                                .assign(
+                                    百分比=lambda d: (
+                                        d["次數"] / total_from_target * 100
+                                        if total_from_target > 0 else 0
+                                    ).map("{:.1f}%".format)
+                                ),
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+                    else:
+                        st.info(f"無資料：{_selected_display} 未曾被配成其他藥品。")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
