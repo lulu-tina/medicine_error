@@ -5,6 +5,7 @@
 執行方式：
     streamlit run app.py
 """
+import base64
 import io
 import logging
 import os
@@ -14,6 +15,7 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
 from matplotlib.ticker import MaxNLocator
+from PIL import Image
 
 warnings.filterwarnings("ignore")
 
@@ -45,7 +47,6 @@ from visualization import (
     plot_monthly_error_trend,
     plot_prescription_scatter,
     plot_weekday_heatmap,
-    plot_weekday_source_facetgrid,
     plot_weekday_source_heatmaps,
     plot_weekday_source_trend_lines,
     plot_weekday_trend_lines,
@@ -320,7 +321,31 @@ h3 {
 # 頁首：Premium 標題橫幅
 # ─────────────────────────────────────────────────────────────────────────────
 
-st.markdown("""
+@st.cache_data(show_spinner=False)
+def _load_logo_base64(path: str, size: int = 112) -> str | None:
+    """讀取 Logo 圖檔，置中裁切為正方形後縮放，回傳 base64 編碼字串。"""
+    if not os.path.exists(path):
+        return None
+    img = Image.open(path).convert("RGBA")
+    w, h = img.size
+    side = min(w, h)
+    left, top = (w - side) // 2, (h - side) // 2
+    img = img.crop((left, top, left + side, top + side)).resize((size, size), Image.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+_logo_b64 = _load_logo_base64(os.path.join(BASE_DIR, "00_input", "logo_2.png"))
+_logo_html = (
+    f'<img src="data:image/png;base64,{_logo_b64}" style="'
+    "width: 56px; height: 56px; border-radius: 50%; object-fit: cover; "
+    'border: none; box-shadow: 0 2px 6px rgba(0,0,0,0.25); flex-shrink: 0;"/>'
+    if _logo_b64
+    else '<div style="font-size: 2.8rem; line-height: 1; filter: drop-shadow(0 2px 4px rgba(0,0,0,0.2));">💊</div>'
+)
+
+st.markdown(f"""
 <div style="
     background: linear-gradient(135deg, #1E3A8A 0%, #1e40af 55%, #2563eb 100%);
     border-radius: 16px;
@@ -331,7 +356,7 @@ st.markdown("""
     align-items: center;
     gap: 18px;
 ">
-    <div style="font-size: 2.8rem; line-height: 1; filter: drop-shadow(0 2px 4px rgba(0,0,0,0.2));">💊</div>
+    {_logo_html}
     <div>
         <h1 style="
             color: #FFFFFF;
@@ -458,6 +483,10 @@ if not error_files:
             <span style="background:#EFF6FF; color:#1E3A8A; border:1px solid #BFDBFE;
                          border-radius:8px; padding:7px 16px; font-size:0.85rem; font-weight:500;">
                 🔍 藥品搜尋
+            </span>
+            <span style="background:#EFF6FF; color:#1E3A8A; border:1px solid #BFDBFE;
+                         border-radius:8px; padding:7px 16px; font-size:0.85rem; font-weight:500;">
+                🧑‍⚕️ 人員配錯查詢
             </span>
         </div>
     </div>
@@ -652,7 +681,7 @@ _SEARCH_DETAIL_COL_CONFIG = {
 # 導覽頁籤
 # ─────────────────────────────────────────────────────────────────────────────
 
-tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
     "📈 月趨勢",
     "💊 藥品組合",
     "👤 新人錯誤",
@@ -660,6 +689,7 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
     "❗ 錯誤原因",
     "📊 處方量分析",
     "🔍 藥品搜尋",
+    "🧑‍⚕️ 人員配錯查詢",
 ])
 
 
@@ -842,15 +872,6 @@ with tab4:
                     )
                     # ── [CHART] plot_weekday_source_heatmaps ─────────────────
                     _show_grid(plot_weekday_source_heatmaps(trend_df, font_prop), ncols=2)
-
-            if not heatmap_df.empty:
-                st.markdown("<div style='margin-top: 8px;'></div>", unsafe_allow_html=True)
-                with st.container(border=True):
-                    _section_title(
-                        "📊", "調劑來源別趨勢對比（分面折線圖）",
-                    )
-                    # ── [CHART] plot_weekday_source_facetgrid ─────────────────
-                    _show(plot_weekday_source_facetgrid(heatmap_df, font_prop))
 
     except Exception as e:
         logger.error("Tab 4 (星期分析) 處理失敗：%s", e, exc_info=True)
@@ -1240,6 +1261,203 @@ with tab7:
                                 )
                         else:
                             st.info(f"無資料：{_selected_display} 未曾被配成其他藥品。")
+
+
+# ── Tab 8：人員配錯查詢 ───────────────────────────────────────────────────────
+with tab8:
+
+    # ── A. 資料預處理（快取，避免每次互動都重算）────────────────────────────
+    @st.cache_data(show_spinner=False)
+    def _prep_staff_lookup(df_all):
+        df = df_all.copy()
+        # 安全代碼：轉字串 → 去除 .0 尾巴 → 去除前後空白 → 轉大寫
+        df["安全代碼"] = (
+            df["調劑人員代碼"].astype(str).str.strip()
+            .str.replace(r"\.0$", "", regex=True)
+            .str.upper()
+        )
+        df["對的藥品"] = df["對的藥品"].fillna("").astype(str).str.strip()
+        df["錯的藥品"] = df["錯的藥品"].fillna("").astype(str).str.strip()
+
+        name_dict = (
+            df[["安全代碼", "調劑人員"]]
+            .dropna(subset=["安全代碼"])
+            .drop_duplicates(subset=["安全代碼"], keep="last")
+            .set_index("安全代碼")["調劑人員"]
+            .to_dict()
+        )
+        return df, name_dict
+
+    df_staff, staff_name_dict = _prep_staff_lookup(df_all)
+    staff_date_min = df_staff["開藥日"].min().date()
+    staff_date_max = df_staff["開藥日"].max().date()
+    _has_qty_cols = "對的數量" in df_staff.columns and "錯的數量" in df_staff.columns
+
+    def _fmt_qty(v):
+        if pd.isna(v):
+            return "-"
+        try:
+            return str(int(v))
+        except (ValueError, TypeError):
+            return str(v)
+
+    # ── B. 篩選條件區 ────────────────────────────────────────────────────────
+    with st.container(border=True):
+        _section_title(
+            "🧑‍⚕️", "人員配錯查詢",
+            "輸入調劑員代碼並選擇日期區間，查詢該人員的「藥品拿錯」與「數量數錯」統計"
+        )
+
+        _sc1, _sc2, _sc3, _sc4 = st.columns([1.3, 1, 1, 0.9])
+        with _sc1:
+            _staff_code_raw = st.text_input(
+                "調劑員代碼",
+                key="staff_query_code",
+                placeholder="例如：F123",
+                help="輸入後自動去除空白並轉大寫；僅作姓名防呆提示，不會立即查詢",
+            )
+            # 即時姓名防呆（僅提示，絕不觸發查詢）
+            _safe_code = _staff_code_raw.strip().upper()
+            if _safe_code.endswith(".0"):
+                _safe_code = _safe_code[:-2]
+            if _safe_code:
+                if _safe_code in staff_name_dict:
+                    st.caption(f"✅ 人員：**{staff_name_dict[_safe_code]}**")
+                else:
+                    st.caption("⚠️ 查無此人")
+        with _sc2:
+            _staff_start = st.date_input(
+                "開始日期", value=staff_date_min,
+                min_value=staff_date_min, max_value=staff_date_max,
+                key="staff_query_start",
+            )
+        with _sc3:
+            _staff_end = st.date_input(
+                "截止日期", value=staff_date_max,
+                min_value=staff_date_min, max_value=staff_date_max,
+                key="staff_query_end",
+            )
+        with _sc4:
+            st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+            _staff_search_clicked = st.button(
+                "🔍 查詢", key="staff_query_btn", use_container_width=True
+            )
+
+    # ── C. 核心查詢與分類邏輯（限按鈕觸發）───────────────────────────────────
+    if _staff_search_clicked:
+        if not _safe_code:
+            st.session_state["staff_query_result"] = {"error": "請輸入調劑員代碼。"}
+        elif _safe_code not in staff_name_dict:
+            st.session_state["staff_query_result"] = {
+                "error": f"查無代碼「{_safe_code}」對應的人員，請確認輸入是否正確。"
+            }
+        elif _staff_start > _staff_end:
+            st.session_state["staff_query_result"] = {"error": "開始日期不可晚於截止日期。"}
+        else:
+            _df_sub = df_staff[
+                (df_staff["安全代碼"] == _safe_code)
+                & (df_staff["開藥日"].dt.date >= _staff_start)
+                & (df_staff["開藥日"].dt.date <= _staff_end)
+            ]
+            st.session_state["staff_query_result"] = {
+                "error": None,
+                "code": _safe_code,
+                "name": staff_name_dict[_safe_code],
+                "start": _staff_start,
+                "end": _staff_end,
+                "df_drug_err": _df_sub[_df_sub["錯的藥品"] != ""],
+                "df_qty_err": _df_sub[_df_sub["錯的藥品"] == ""],
+            }
+
+    # ── D. 結果呈現 ──────────────────────────────────────────────────────────
+    _staff_result = st.session_state.get("staff_query_result")
+
+    if _staff_result is None:
+        st.info("請輸入調劑員代碼並選擇日期區間，按下「🔍 查詢」開始分析。")
+    elif _staff_result["error"]:
+        st.warning(_staff_result["error"])
+    else:
+        _df_drug_err = _staff_result["df_drug_err"]
+        _df_qty_err  = _staff_result["df_qty_err"]
+
+        st.markdown(f"""
+        <div style="
+            background: linear-gradient(135deg, #EFF6FF, #DBEAFE);
+            border: 1px solid #93C5FD;
+            border-left: 4px solid #1E3A8A;
+            border-radius: 10px;
+            padding: 12px 18px;
+            margin: 4px 0 14px 0;
+            font-size: 0.88rem;
+            color: #1e3a8a;
+        ">
+            🧑‍⚕️ &nbsp; 查詢對象：<strong>{_staff_result['name']}</strong>（{_staff_result['code']}）
+            &nbsp;｜&nbsp; 區間：<strong>{_staff_result['start']} ～ {_staff_result['end']}</strong>
+        </div>
+        """, unsafe_allow_html=True)
+
+        _m1, _m2 = st.columns(2)
+        with _m1:
+            st.metric("🔴 藥品拿錯次數", f"{len(_df_drug_err)} 次")
+        with _m2:
+            st.metric("🔵 數量數錯次數", f"{len(_df_qty_err)} 次")
+
+        if _df_drug_err.empty and _df_qty_err.empty:
+            st.info("此區間內查無該人員的配錯紀錄。")
+
+        # 🔴 藥品錯誤統計
+        if not _df_drug_err.empty:
+            st.markdown("<div style='margin-top: 8px;'></div>", unsafe_allow_html=True)
+            with st.container(border=True):
+                _section_title("🔴", "藥品錯誤統計", "依「對的藥品／錯的藥品」分組計數，由大到小排序")
+                _drug_stat = (
+                    _df_drug_err.groupby(["對的藥品", "錯的藥品"])
+                    .size().reset_index(name="次數")
+                    .sort_values("次數", ascending=False)
+                )
+                st.dataframe(_drug_stat, use_container_width=True, hide_index=True)
+
+        # 🔵 數量錯誤統計
+        if not _df_qty_err.empty:
+            st.markdown("<div style='margin-top: 8px;'></div>", unsafe_allow_html=True)
+            with st.container(border=True):
+                _section_title("🔵", "數量錯誤統計", "依「對的藥品」分組計數，由大到小排序")
+                _qty_stat = (
+                    _df_qty_err.groupby(["對的藥品"])
+                    .size().reset_index(name="次數")
+                    .sort_values("次數", ascending=False)
+                )
+                st.dataframe(_qty_stat, use_container_width=True, hide_index=True)
+
+        # 📝 藥品錯誤歷程
+        if not _df_drug_err.empty:
+            st.markdown("<div style='margin-top: 8px;'></div>", unsafe_allow_html=True)
+            with st.container(border=True):
+                _section_title("📝", "藥品錯誤歷程", "依日期由新到舊排序")
+                _drug_hist = (
+                    _df_drug_err[["開藥日", "對的藥品", "錯的藥品"]]
+                    .rename(columns={"開藥日": "日期"})
+                    .sort_values("日期", ascending=False)
+                )
+                _drug_hist["日期"] = _drug_hist["日期"].dt.date
+                st.dataframe(_drug_hist, use_container_width=True, hide_index=True)
+
+        # 📝 數量錯誤歷程
+        if not _df_qty_err.empty:
+            st.markdown("<div style='margin-top: 8px;'></div>", unsafe_allow_html=True)
+            with st.container(border=True):
+                _section_title("📝", "數量錯誤歷程", "依日期由新到舊排序")
+                if _has_qty_cols:
+                    _qty_hist = _df_qty_err[["開藥日", "對的藥品", "對的數量", "錯的數量"]].copy()
+                    _qty_hist["內容"] = _qty_hist.apply(
+                        lambda r: f"{_fmt_qty(r['對的數量'])} → {_fmt_qty(r['錯的數量'])}", axis=1
+                    )
+                    _qty_hist = _qty_hist[["開藥日", "對的藥品", "內容"]]
+                else:
+                    _qty_hist = _df_qty_err[["開藥日", "對的藥品"]].copy()
+                _qty_hist = _qty_hist.rename(columns={"開藥日": "日期"}).sort_values("日期", ascending=False)
+                _qty_hist["日期"] = _qty_hist["日期"].dt.date
+                st.dataframe(_qty_hist, use_container_width=True, hide_index=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

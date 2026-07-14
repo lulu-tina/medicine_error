@@ -38,7 +38,6 @@ from visualization import (
     plot_weekday_heatmap,
     plot_weekday_source_trend_lines,
     plot_weekday_source_heatmaps,
-    plot_weekday_source_facetgrid,
     plot_error_reason_pies,
     plot_error_reason_trend,
     plot_prescription_scatter,
@@ -95,10 +94,9 @@ def main():
     _show(plot_weekday_trend_lines(dfs_named, font_prop))
     _show(plot_weekday_heatmap(dfs_named, font_prop))
 
-    trend_df, heatmap_df = calc_weekday_source_trend(dfs_named)
+    trend_df, _ = calc_weekday_source_trend(dfs_named)
     _show_many(plot_weekday_source_trend_lines(trend_df, font_prop))
     _show_many(plot_weekday_source_heatmaps(trend_df, font_prop))
-    _show(plot_weekday_source_facetgrid(heatmap_df, font_prop))
 
     # ── 錯誤原因分析 ──────────────────────────────────────────────────────
     _show_many(plot_error_reason_pies(dfs_named, font_prop, save_dir="./content"))
