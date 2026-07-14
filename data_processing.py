@@ -22,6 +22,9 @@ _ERROR_COLS = [
     "錯誤狀態", "錯誤原因", "錯誤類型",
 ]
 
+# 選填欄位：部分月份檔案可能沒有這些欄位，讀取前需先偵測是否存在
+_ERROR_COLS_OPTIONAL = ["對的數量", "錯的數量"]
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 調劑錯誤資料
@@ -30,10 +33,17 @@ _ERROR_COLS = [
 def _read_error_file(file):
     """檔案路徑或 file-like 物件 → 原始 DataFrame（支援 .xlsx / .csv）。"""
     name = getattr(file, "name", str(file))
-    kwargs = dict(dtype={"開藥日": str, "領藥號": str}, usecols=_ERROR_COLS)
-    if str(name).lower().endswith(".csv"):
-        return pd.read_csv(file, **kwargs)
-    return pd.read_excel(file, **kwargs)
+    is_csv = str(name).lower().endswith(".csv")
+    reader = pd.read_csv if is_csv else pd.read_excel
+
+    # 先偵測實際存在的欄位，選填欄位（對的數量/錯的數量）不一定每個檔案都有
+    header_cols = set(reader(file, nrows=0).columns)
+    if hasattr(file, "seek"):
+        file.seek(0)
+    usecols = _ERROR_COLS + [c for c in _ERROR_COLS_OPTIONAL if c in header_cols]
+
+    kwargs = dict(dtype={"開藥日": str, "領藥號": str}, usecols=usecols)
+    return reader(file, **kwargs)
 
 
 def preprocess_excel(file):
