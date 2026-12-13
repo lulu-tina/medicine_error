@@ -410,3 +410,179 @@ def get_low_volume_high_error_days(merged, max_volume=3000, top_n=10):
         "錯誤率 (%)":      filtered["錯誤率"].map(lambda x: f"{x:.2%}"),
     })
     return display_table.sort_values("錯誤率 (%)", ascending=False).head(top_n)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 年度統計：錯誤率最高的藥 / 4 級管制藥品組合
+# ─────────────────────────────────────────────────────────────────────────────
+
+# 藥名中出現「管4」即視為第四級管制藥品（同時接受全形 ４ 與 國字 四）
+CONTROLLED4_PATTERN = r"管\s*[4４四]"
+
+
+def slice_period(df_all, end_period=None, months=12):
+    """
+    取 end_period（含）往回 months 個月的資料。end_period 未給時取資料最後一個月。
+    回傳 (子集 DataFrame, 起始 Period, 結束 Period)。
+    """
+    ym = df_all["開藥日"].dt.to_period("M")
+    end = pd.Period(end_period, freq="M") if end_period else ym.max()
+    start = end - (months - 1)
+    return df_all[(ym >= start) & (ym <= end)].copy(), start, end
+
+
+def slice_year(df_all, year):
+    """取某一西元年（1/1–12/31）的資料。"""
+    sub = df_all[df_all["開藥日"].dt.year == int(year)].copy()
+    return sub, pd.Period(f"{year}-01", freq="M"), pd.Period(f"{year}-12", freq="M")
+
+
+def _code_name_map(df):
+    """藥品代碼 → 藥品名稱（同代碼多種寫法時取最常出現者）。"""
+    long = pd.concat([
+        df[["對的藥品代碼", "對的藥品"]].set_axis(["代碼", "名稱"], axis=1),
+        df[["錯的藥品代碼", "錯的藥品"]].set_axis(["代碼", "名稱"], axis=1),
+    ]).dropna()
+    long["代碼"] = long["代碼"].astype(str)
+    return long.groupby("代碼")["名稱"].agg(lambda s: s.astype(str).value_counts().idxmax())
+
+
+_TOP_DRUG_COLS = [
+    "藥品代碼", "藥品名稱", "涉及錯誤筆數", "錯誤率",
+    "應給此藥卻配錯", "誤給成此藥", "數量錯",
+    "Dispensing Error", "Near Miss", "門診", "住院", "急診",
+]
+
+
+def get_top_error_drugs(df, top_n=20):
+    """
+    期間內「錯誤率」最高的藥品。
+
+    資料只有錯誤紀錄、沒有各藥品的總調劑量，因此錯誤率定義為：
+        錯誤率 = 該藥品涉及的錯誤筆數 ÷ 期間內全部錯誤筆數
+    一筆錯誤會同時涉及「對的藥」與「錯的藥」兩個藥品，所以各藥錯誤率加總會超過 100%。
+    同一筆紀錄中對錯藥相同（數量錯）只算一次。
+
+    回傳 (DataFrame, 期間總錯誤筆數)。
+    """
+    total = len(df)
+    if total == 0:
+        return pd.DataFrame(columns=_TOP_DRUG_COLS), 0
+
+    d = df.reset_index(drop=True).copy()
+    d["_rid"] = d.index
+    r_code = d["對的藥品代碼"].astype("string")
+    w_code = d["錯的藥品代碼"].astype("string")
+    same = (r_code == w_code).fillna(False)
+
+    right = d[r_code.notna()].assign(
+        代碼=r_code[r_code.notna()].astype(str),
+        角色=np.where(same[r_code.notna()], "數量錯", "應給此藥卻配錯"),
+    )
+    wrong = d[w_code.notna() & ~same].assign(
+        代碼=w_code[w_code.notna() & ~same].astype(str), 角色="誤給成此藥",
+    )
+    long = pd.concat([right, wrong], ignore_index=True)
+    long = long.drop_duplicates(subset=["_rid", "代碼"])  # 每筆錯誤每個藥最多算一次
+    if long.empty:
+        return pd.DataFrame(columns=_TOP_DRUG_COLS), total
+
+    out = long.groupby("代碼").size().rename("涉及錯誤筆數").to_frame()
+    for part in ["角色", "錯誤狀態", "扣庫別"]:
+        out = out.join(long.groupby(["代碼", part]).size().unstack(fill_value=0))
+    for c in _TOP_DRUG_COLS[4:]:
+        if c not in out.columns:
+            out[c] = 0
+    out = out.fillna(0)
+
+    out["錯誤率"] = out["涉及錯誤筆數"] / total
+    names = _code_name_map(d)
+    out = out.reset_index().rename(columns={"代碼": "藥品代碼"})
+    out["藥品名稱"] = out["藥品代碼"].map(names).fillna(out["藥品代碼"])
+    out = out.sort_values(["涉及錯誤筆數", "Dispensing Error"], ascending=False).head(top_n)
+    for c in _TOP_DRUG_COLS:
+        if c not in ("藥品代碼", "藥品名稱", "錯誤率"):
+            out[c] = out[c].astype(int)
+    return out[_TOP_DRUG_COLS].reset_index(drop=True), total
+
+
+_C4_COLS = [
+    "藥品A", "藥品B", "錯誤次數", "A配成B", "B配成A",
+    "Dispensing Error", "Near Miss",
+    "佔管4組合錯誤", "佔全部錯誤", "門診", "住院", "急診",
+    "藥品A代碼", "藥品B代碼",
+]
+
+
+def is_controlled4(names):
+    """藥名 Series → 是否為第四級管制藥（名稱含「管4」）。"""
+    return names.astype(str).str.contains(CONTROLLED4_PATTERN, regex=True, na=False)
+
+
+def get_controlled4_pair_errors(df):
+    """
+    第四級管制藥品互相配錯的組合統計（例如 Xanax ⇄ Ativan、Eurodin ⇄ Erispan-S）。
+
+    條件：「對的藥品」與「錯的藥品」名稱都含「管4」，且兩者是不同藥品（排除數量錯）。
+    組合不分方向（A→B 與 B→A 視為同一組），藥品A 為較常「應給卻被配錯」的那一方。
+
+        佔管4組合錯誤 = 該組合次數 ÷ 期間內所有管4⇄管4 組合錯誤次數
+        佔全部錯誤     = 該組合次數 ÷ 期間內全部錯誤筆數
+
+    回傳 (DataFrame, 摘要 dict)。
+    """
+    total_all = len(df)
+    summary = {"全部錯誤": total_all, "管4組合錯誤": 0, "管4數量錯": 0, "涉及管4錯誤": 0}
+    if total_all == 0:
+        return pd.DataFrame(columns=_C4_COLS), summary
+
+    r4 = is_controlled4(df["對的藥品"])
+    w4 = is_controlled4(df["錯的藥品"])
+    r_code = df["對的藥品代碼"].astype(str)
+    w_code = df["錯的藥品代碼"].astype(str)
+    same = r_code == w_code
+
+    summary["涉及管4錯誤"] = int((r4 | w4).sum())
+    summary["管4數量錯"] = int((r4 & w4 & same).sum())
+
+    c4 = df[r4 & w4 & ~same & df["藥品組合"].notna()].copy()
+    summary["管4組合錯誤"] = len(c4)
+    if c4.empty:
+        return pd.DataFrame(columns=_C4_COLS), summary
+
+    c4["_x"] = c4["藥品組合"].map(lambda p: p[0])
+    c4["_y"] = c4["藥品組合"].map(lambda p: p[1])
+    c4["_xy"] = c4["對的藥品代碼"].astype(str) == c4["_x"]
+
+    g = c4.groupby("藥品組合")
+    out = pd.DataFrame({
+        "錯誤次數": g.size(),
+        "_x": g["_x"].first(),
+        "_y": g["_y"].first(),
+        "_n_xy": g["_xy"].sum().astype(int),
+    })
+    out["_n_yx"] = out["錯誤次數"] - out["_n_xy"]
+    for part in ["錯誤狀態", "扣庫別"]:
+        out = out.join(c4.groupby(["藥品組合", part]).size().unstack(fill_value=0))
+    for c in ["Dispensing Error", "Near Miss", "門診", "住院", "急診"]:
+        if c not in out.columns:
+            out[c] = 0
+    out = out.fillna(0)
+
+    # 以較常見的方向決定 A / B
+    swap = out["_n_yx"] > out["_n_xy"]
+    out["藥品A代碼"] = np.where(swap, out["_y"], out["_x"])
+    out["藥品B代碼"] = np.where(swap, out["_x"], out["_y"])
+    out["A配成B"] = np.where(swap, out["_n_yx"], out["_n_xy"])
+    out["B配成A"] = np.where(swap, out["_n_xy"], out["_n_yx"])
+
+    names = _code_name_map(c4)
+    out["藥品A"] = out["藥品A代碼"].map(names)
+    out["藥品B"] = out["藥品B代碼"].map(names)
+    out["佔管4組合錯誤"] = out["錯誤次數"] / len(c4)
+    out["佔全部錯誤"] = out["錯誤次數"] / total_all
+    for c in ["錯誤次數", "A配成B", "B配成A", "Dispensing Error", "Near Miss", "門診", "住院", "急診"]:
+        out[c] = out[c].astype(int)
+
+    out = out.sort_values(["錯誤次數", "Dispensing Error"], ascending=False)
+    return out[_C4_COLS].reset_index(drop=True), summary

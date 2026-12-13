@@ -30,6 +30,9 @@ from analysis import (
     calc_error_reason_trend,
     get_high_risk_days,
     get_low_volume_high_error_days,
+    get_top_error_drugs,
+    get_controlled4_pair_errors,
+    slice_period,
 )
 from visualization import (
     setup_font,
@@ -41,6 +44,8 @@ from visualization import (
     plot_error_reason_pies,
     plot_error_reason_trend,
     plot_prescription_scatter,
+    plot_top_error_drugs,
+    plot_controlled4_pairs,
 )
 
 
@@ -63,7 +68,26 @@ def main():
 
     # ── 資料載入 ──────────────────────────────────────────────────────────
     df_all, df_ud_all, df_opd_all = load_all_error_data("./00_input/*.xlsx")
-    dfs_named = build_quarterly_windows(df_all, end_period="2026-02")
+    end_period = df_all["開藥日"].max().to_period("M").strftime("%Y-%m")  # 依資料自動偵測
+    dfs_named = build_quarterly_windows(df_all, end_period=end_period)
+
+    # ── 近 12 個月：錯誤率最高的藥 / 4 級管制藥品配錯組合 ────────────────────
+    df_year, p_start, p_end = slice_period(df_all, months=12)
+    top_drugs, total_year = get_top_error_drugs(df_year, top_n=20)
+    print(f"\n=== 錯誤率最高的藥品 Top 20（{p_start}～{p_end}，共 {total_year} 筆錯誤）===")
+    print(top_drugs.assign(錯誤率=top_drugs["錯誤率"].map("{:.2%}".format)).to_string(index=False))
+    if not top_drugs.empty:
+        _show(plot_top_error_drugs(top_drugs, font_prop, save_path="./content/top_error_drugs.png"))
+
+    c4_pairs, c4_sum = get_controlled4_pair_errors(df_year)
+    print(f"\n=== 4 級管制藥品配錯組合（{p_start}～{p_end}）===")
+    print(f"管4⇄管4 配錯 {c4_sum['管4組合錯誤']} 次，佔全部錯誤 "
+          f"{c4_sum['管4組合錯誤'] / max(c4_sum['全部錯誤'], 1):.2%}")
+    if not c4_pairs.empty:
+        print(c4_pairs[["藥品A", "藥品B", "錯誤次數", "A配成B", "B配成A", "佔管4組合錯誤"]]
+              .assign(佔管4組合錯誤=lambda d: d["佔管4組合錯誤"].map("{:.1%}".format))
+              .to_string(index=False))
+        _show(plot_controlled4_pairs(c4_pairs.head(15), font_prop, save_path="./content/controlled4_pairs.png"))
 
     # ── 月趨勢（Dispensing Error 比例） ────────────────────────────────────
     monthly_error_rate = calc_monthly_error_rate(df_all)

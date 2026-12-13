@@ -3,6 +3,6 @@ numpy
 matplotlib
 seaborn
 openpyxl
-streamlit
+streamlit>=1.37
 plotly
 Pillow

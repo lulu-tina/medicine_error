@@ -326,3 +326,56 @@ def plot_prescription_scatter(merged, font_prop):
     plt.grid(alpha=0.3)
     plt.tight_layout()
     return fig
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 年度統計
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _hbar(labels, values, annotations, title, xlabel, font_prop, color):
+    n = len(labels)
+    fig, ax = plt.subplots(figsize=(9, max(2.2, 0.42 * n + 1.0)))
+    y = range(n)
+    ax.barh(list(y), values, color=color, height=0.6)
+    ax.set_yticks(list(y))
+    ax.set_yticklabels(labels, fontproperties=font_prop, fontsize=9)
+    ax.invert_yaxis()
+    vmax = max(values) if len(values) else 1
+    for i, (v, txt) in enumerate(zip(values, annotations)):
+        ax.text(v + vmax * 0.01, i, txt, va="center", fontsize=8.5, fontproperties=font_prop)
+    ax.set_xlim(0, vmax * 1.22)
+    ax.set_title(title, fontproperties=font_prop)
+    ax.set_xlabel(xlabel, fontproperties=font_prop)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.grid(axis="x", alpha=0.3)
+    plt.tight_layout()
+    return fig
+
+
+def _short(name, n=34):
+    name = str(name)
+    return name if len(name) <= n else name[: n - 1] + "…"
+
+
+def plot_top_error_drugs(top_df, font_prop, title="錯誤率最高的藥品", save_path=None):
+    """錯誤率最高藥品橫條圖（輸入為 analysis.get_top_error_drugs 結果）。回傳 Figure。"""
+    labels = [_short(n) for n in top_df["藥品名稱"]]
+    ann = [f"{c} 筆 ({r:.1%})" for c, r in zip(top_df["涉及錯誤筆數"], top_df["錯誤率"])]
+    fig = _hbar(labels, top_df["涉及錯誤筆數"].tolist(), ann, title,
+                "涉及錯誤筆數", font_prop, "#2563eb")
+    if save_path:
+        os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
+        fig.savefig(save_path, dpi=200, bbox_inches="tight")
+    return fig
+
+
+def plot_controlled4_pairs(pairs_df, font_prop, title="4 級管制藥品配錯組合", save_path=None):
+    """管4 組合錯誤橫條圖（輸入為 analysis.get_controlled4_pair_errors 結果）。回傳 Figure。"""
+    labels = [f"{_short(a, 22)} ⇄ {_short(b, 22)}" for a, b in zip(pairs_df["藥品A"], pairs_df["藥品B"])]
+    ann = [f"{c} 次 ({r:.1%})" for c, r in zip(pairs_df["錯誤次數"], pairs_df["佔管4組合錯誤"])]
+    fig = _hbar(labels, pairs_df["錯誤次數"].tolist(), ann, title,
+                "錯誤次數", font_prop, "#b91c1c")
+    if save_path:
+        os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
+        fig.savefig(save_path, dpi=200, bbox_inches="tight")
+    return fig

@@ -36,6 +36,19 @@ Dependencies: `pandas`, `numpy`, `matplotlib`, `seaborn`, `openpyxl`
 - `content/` — output directory for saved charts (`trend.png`, `bar.png`)
 - `merged.xlsx`, `test.xlsx`, `try.xlsx` — intermediate/debug exports
 
+## Auto-sync (Streamlit app)
+
+- The app reads every `.xlsx` / `.csv` in the sync folder (default `00_input/`, override with env `MED_ERROR_DATA_DIR` or the sidebar path). Prescription-volume files go in its `MedicationSummary/` subfolder.
+- Loading is cached on the folder signature (path, mtime, size); a `st.fragment(run_every=30)` watcher reruns the app when files are added, changed or removed. Excel lock files (`~$*.xlsx`) are ignored.
+- Files uploaded in the sidebar are saved into the sync folder (same name + different content = overwrite).
+- Records duplicated across files (e.g. a merged half-year file plus a single-month file) are de-duplicated in `_dedupe_across_files`.
+
+## Annual statistics (tab 「📆 年度高風險藥品」)
+
+- `analysis.get_top_error_drugs` — 錯誤率 = errors involving the drug ÷ all errors in the period (no per-drug dispensing volume exists in the data).
+- `analysis.get_controlled4_pair_errors` — pairs where both 對的藥品 and 錯的藥品 names contain 「管4」(also 管４/管四), different drugs, direction-agnostic.
+- Period: last 12 months (default) or a calendar year.
+
 ## Key Data Concepts
 
 **Input columns** (from error Excel files):

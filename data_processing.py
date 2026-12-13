@@ -4,6 +4,7 @@
 """
 import glob
 import io
+import os
 import re
 
 import numpy as np
@@ -84,23 +85,145 @@ def preprocess_excel(file):
     )
     # Keep code columns — needed for directional error counting in analysis
 
-    df_ud  = df[df["扣庫別"].isin(["住院", "急診"])]
-    df_opd = df[df["扣庫別"] == "門診"]
+    df_ud, df_opd = _split_by_dept(df)
     return df, df_ud, df_opd
 
 
+def _dedupe_across_files(frames):
+    """
+    合併多個檔案的 df_all，並移除「跨檔案」重複的紀錄。
+
+    自動同步後資料夾內可能同時有合併檔（如 202501_202506.xlsx）與單月檔
+    （如 202506.xlsx），同一筆紀錄會出現兩次。這裡的規則是：
+    同一筆完全相同的紀錄，以「單一檔案內出現的最多次數」為準，
+    因此同檔內真的重複的紀錄會保留，跨檔重複的會被去除。
+    回傳 (合併後 DataFrame, 被移除的筆數)。
+    """
+    if not frames:
+        return pd.DataFrame(), 0
+    tagged = []
+    for i, f in enumerate(frames):
+        f = f.copy()
+        f["_file_idx"] = i
+        tagged.append(f)
+    df = pd.concat(tagged, ignore_index=True)
+
+    key_cols = [c for c in df.columns if c not in ("_file_idx", "藥品組合")]
+    key = df[key_cols].astype(str).agg("\x1f".join, axis=1)
+    df["_occ"] = df.groupby([key, df["_file_idx"]]).cumcount()
+    before = len(df)
+    df = df[~pd.DataFrame({"k": key, "o": df["_occ"]}).duplicated()]
+    removed = before - len(df)
+    return df.drop(columns=["_file_idx", "_occ"]).reset_index(drop=True), removed
+
+
+def _split_by_dept(df_all):
+    df_ud  = df_all[df_all["扣庫別"].isin(["住院", "急診"])]
+    df_opd = df_all[df_all["扣庫別"] == "門診"]
+    return df_ud, df_opd
+
+
 def _concat_results(results):
-    df_all    = pd.concat([r[0] for r in results], ignore_index=True)
-    df_ud_all = pd.concat([r[1] for r in results], ignore_index=True)
-    df_opd_all = pd.concat([r[2] for r in results], ignore_index=True)
+    df_all, removed = _dedupe_across_files([r[0] for r in results])
+    if removed:
+        print(f"已移除跨檔案重複紀錄 {removed} 筆")
+    df_ud_all, df_opd_all = _split_by_dept(df_all)
     print(f"df_all: {df_all.shape}，df_ud_all: {df_ud_all.shape}，df_opd_all: {df_opd_all.shape}")
-    print(f"日期範圍：{df_all['開藥日'].min().date()} ~ {df_all['開藥日'].max().date()}")
+    if not df_all.empty:
+        print(f"日期範圍：{df_all['開藥日'].min().date()} ~ {df_all['開藥日'].max().date()}")
     return df_all, df_ud_all, df_opd_all
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 資料夾自動同步
+# ─────────────────────────────────────────────────────────────────────────────
+
+_PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# 同步資料夾：可用環境變數 MED_ERROR_DATA_DIR 指到共用磁碟 / OneDrive 資料夾
+DEFAULT_DATA_DIR = os.environ.get("MED_ERROR_DATA_DIR") or os.path.join(_PROJECT_DIR, "00_input")
+MEDICATION_SUBDIR = "MedicationSummary"
+DATA_EXTS = (".xlsx", ".csv")
+
+
+def _is_data_file(name):
+    # 排除 Excel 開啟中產生的鎖定檔（~$xxx.xlsx）與隱藏檔
+    return (
+        name.lower().endswith(DATA_EXTS)
+        and not name.startswith("~$")
+        and not name.startswith(".")
+    )
+
+
+def scan_data_folder(folder):
+    """
+    列出資料夾（不含子資料夾）中的 .xlsx / .csv。
+    回傳依檔名排序的 tuple[(完整路徑, 修改時間, 檔案大小)]，可直接當作快取鍵 /
+    變更偵測的簽章：檔案新增、刪除或內容被覆蓋時，簽章都會不同。
+    """
+    if not folder or not os.path.isdir(folder):
+        return tuple()
+    out = []
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        if os.path.isfile(path) and _is_data_file(name):
+            st_ = os.stat(path)
+            out.append((path, st_.st_mtime_ns, st_.st_size))
+    return tuple(out)
+
+
+def folder_signature(folder):
+    """調劑錯誤檔 + 處方量檔的合併簽章。"""
+    return (
+        scan_data_folder(folder),
+        scan_data_folder(os.path.join(folder, MEDICATION_SUBDIR)),
+    )
+
+
+def load_error_files_safely(paths):
+    """
+    逐檔讀取調劑錯誤資料；單一檔案讀取失敗（格式不符、正在複製中…）時略過並記錄，
+    不影響其他檔案。回傳 (df_all, df_ud_all, df_opd_all, failed: list[(檔名, 錯誤訊息)])。
+    """
+    results, failed = [], []
+    for p in paths:
+        try:
+            results.append(preprocess_excel(p))
+        except Exception as e:  # noqa: BLE001
+            failed.append((os.path.basename(str(p)), str(e)))
+    if not results:
+        raise FileNotFoundError("沒有任何可讀取的調劑錯誤檔案")
+    return (*_concat_results(results), failed)
+
+
+def save_uploaded_to_folder(files_data, folder, subdir=None):
+    """
+    將上傳的檔案寫入同步資料夾，之後就不用再上傳。
+    files_data: list[(檔名, bytes)]。同名且內容相同 → 略過；同名內容不同 → 覆蓋（視為更新版）。
+    回傳 (saved: list[str], skipped: list[str])。寫入失敗時拋出 OSError。
+    """
+    target = os.path.join(folder, subdir) if subdir else folder
+    os.makedirs(target, exist_ok=True)
+    saved, skipped = [], []
+    for name, data in files_data:
+        name = os.path.basename(name)
+        path = os.path.join(target, name)
+        if os.path.exists(path):
+            with open(path, "rb") as fh:
+                if fh.read() == data:
+                    skipped.append(name)
+                    continue
+        tmp = path + ".part"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+        saved.append(name)
+    return saved, skipped
 
 
 def load_all_error_data(input_glob="./00_input/*.xlsx"):
     """載入所有調劑錯誤 Excel / CSV（glob 路徑），回傳 (df_all, df_ud_all, df_opd_all)。"""
-    files = glob.glob(input_glob)
+    files = [f for f in glob.glob(input_glob) if _is_data_file(os.path.basename(f))]
     if not files:
         raise FileNotFoundError(f"找不到任何檔案：{input_glob}")
     return _concat_results([preprocess_excel(f) for f in files])
@@ -215,7 +338,7 @@ def _parse_medication_files(file_list):
 
 def preprocess_medication_summary(input_glob="./00_input/MedicationSummary/*.xlsx"):
     """讀取門診處方量 + 達成率（glob 路徑），回傳合併後的 DataFrame。"""
-    files = glob.glob(input_glob)
+    files = [f for f in glob.glob(input_glob) if _is_data_file(os.path.basename(f))]
     print("抓到檔案:", files)
     return _parse_medication_files(files)
 

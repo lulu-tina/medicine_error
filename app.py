@@ -25,10 +25,16 @@ logger = logging.getLogger(__name__)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 from data_processing import (
+    DEFAULT_DATA_DIR,
+    MEDICATION_SUBDIR,
+    _parse_medication_files,
     build_opd_error_rate,
     build_quarterly_windows,
+    folder_signature,
+    load_error_files_safely,
     load_from_uploaded_files,
     preprocess_medication_from_buffers,
+    save_uploaded_to_folder,
 )
 from analysis import (
     calc_error_reason_trend,
@@ -40,6 +46,10 @@ from analysis import (
     get_low_volume_high_error_days,
     get_new_staff_errors_per_window,
     get_top_drug_pairs_per_window,
+    get_controlled4_pair_errors,
+    get_top_error_drugs,
+    slice_period,
+    slice_year,
 )
 from visualization import (
     plot_error_reason_pies,
@@ -50,6 +60,8 @@ from visualization import (
     plot_weekday_source_heatmaps,
     plot_weekday_source_trend_lines,
     plot_weekday_trend_lines,
+    plot_controlled4_pairs,
+    plot_top_error_drugs,
     setup_font,
 )
 
@@ -383,55 +395,119 @@ font_prop = setup_font(BASE_DIR)
 # 側邊欄：檔案上傳 & 設定
 # ─────────────────────────────────────────────────────────────────────────────
 
+_AUTO_CHECK_SECONDS = 30
+
 with st.sidebar:
     st.markdown("""
     <div style="text-align: center; padding: 4px 0 16px 0;">
         <div style="font-size: 2rem; margin-bottom: 4px;">📁</div>
         <h2 style="margin: 0; font-size: 1rem; color: #1E3A8A;">資料管理中心</h2>
-        <p style="margin: 4px 0 0 0; color: #94A3B8; font-size: 0.78rem;">上傳資料以啟動分析</p>
+        <p style="margin: 4px 0 0 0; color: #94A3B8; font-size: 0.78rem;">新檔放進同步資料夾即自動更新</p>
     </div>
     """, unsafe_allow_html=True)
 
     st.markdown("---")
 
-    st.markdown("**📂 調劑錯誤資料**")
+    st.markdown("**🔄 自動同步資料夾**")
+    data_dir = st.text_input(
+        "同步資料夾路徑",
+        value=st.session_state.get("data_dir", DEFAULT_DATA_DIR),
+        help=(
+            "把每月的調劑錯誤 Excel 直接存進這個資料夾，系統會自動偵測並更新統計。\n\n"
+            f"處方量檔請放在子資料夾「{MEDICATION_SUBDIR}」。\n\n"
+            "預設值可用環境變數 MED_ERROR_DATA_DIR 設定（例如指到共用磁碟或 OneDrive）。"
+        ),
+        label_visibility="collapsed",
+    ).strip()
+    st.session_state["data_dir"] = data_dir
+    auto_sync = st.toggle(
+        f"每 {_AUTO_CHECK_SECONDS} 秒自動檢查新檔", value=True,
+        help="開啟時，資料夾內檔案有新增、修改或刪除會自動重新計算，不需重新整理頁面。",
+    )
+    if st.button("🔄 立即重新同步", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
+
+    st.markdown("---")
+
+    st.markdown("**📤 上傳新檔（存入同步資料夾）**")
     error_files = st.file_uploader(
         "上傳調劑錯誤檔案",
         type=["xlsx", "csv"],
         accept_multiple_files=True,
-        help="每月一檔或合併檔皆可，支援 .xlsx 與 .csv 格式",
+        help="上傳後會存進同步資料夾，下次開啟就不用再上傳。同名檔會以新版覆蓋。",
         label_visibility="collapsed",
+        key="upload_error",
     )
-
-    st.markdown("""
-    <p style="color: #94A3B8; font-size: 0.76rem; margin: 4px 0 12px 0;">
-        支援 .xlsx / .csv，可一次選取多檔
-    </p>
-    """, unsafe_allow_html=True)
-
-    st.markdown("---")
-
-    st.markdown("**📊 處方量 & 達成率資料**")
     med_files = st.file_uploader(
-        "上傳處方量資料",
+        "上傳處方量資料（選填）",
         type=["xlsx", "csv"],
         accept_multiple_files=True,
-        help="用於「處方量分析」頁籤，通常為年度 Excel 檔",
-        label_visibility="collapsed",
+        help=f"存入 {MEDICATION_SUBDIR} 子資料夾，用於「處方量分析」頁籤",
+        key="upload_med",
     )
 
-    st.markdown("""
-    <p style="color: #94A3B8; font-size: 0.76rem; margin: 4px 0 0 0;">
-        選填 — 啟用「處方量分析」頁籤所需
-    </p>
-    """, unsafe_allow_html=True)
+
+# ── 上傳檔寫入同步資料夾（只處理一次，之後由資料夾讀取）───────────────────────
+_error_upload_data = [(f.name, f.getvalue()) for f in error_files] if error_files else []
+_med_upload_data   = [(f.name, f.getvalue()) for f in med_files] if med_files else []
+_memory_only_error, _memory_only_med = [], []   # 無法寫入資料夾時改用記憶體
+
+for _files, _sub, _fallback in [
+    (_error_upload_data, None, _memory_only_error),
+    (_med_upload_data, MEDICATION_SUBDIR, _memory_only_med),
+]:
+    if not _files:
+        continue
+    try:
+        _saved, _ = save_uploaded_to_folder(_files, data_dir, _sub)
+        if _saved:
+            st.toast(f"已存入同步資料夾：{', '.join(_saved)}", icon="✅")
+    except OSError as e:
+        logger.error("無法寫入同步資料夾 %s：%s", data_dir, e)
+        _fallback.extend(_files)
+
+if _memory_only_error or _memory_only_med:
+    with st.sidebar:
+        st.warning("⚠️ 無法寫入同步資料夾，本次上傳只在這個瀏覽器分頁有效。請確認資料夾路徑與權限。")
+
+
+# ── 掃描資料夾 ────────────────────────────────────────────────────────────────
+_sig = folder_signature(data_dir)
+_error_sig, _med_sig = _sig
+st.session_state["_data_sig"] = _sig
+
+with st.sidebar:
+    if not os.path.isdir(data_dir):
+        st.caption(f"⚠️ 找不到資料夾，上傳檔案時會自動建立：`{data_dir}`")
+    else:
+        with st.expander(f"📄 資料夾內檔案（{len(_error_sig)} 個錯誤檔、{len(_med_sig)} 個處方量檔）"):
+            for _p, _mt, _sz in _error_sig:
+                _t = pd.Timestamp(_mt, unit="ns", tz="UTC").tz_convert("Asia/Taipei").strftime("%m/%d %H:%M")
+                st.markdown(f"<span style='font-size:0.78rem'>• {os.path.basename(_p)} "
+                            f"<span style='color:#94A3B8'>（{_t}）</span></span>",
+                            unsafe_allow_html=True)
+            for _p, _mt, _sz in _med_sig:
+                st.markdown(f"<span style='font-size:0.78rem'>• {MEDICATION_SUBDIR}/{os.path.basename(_p)}</span>",
+                            unsafe_allow_html=True)
+
+
+# ── 背景檢查：資料夾變動時自動重新整理整頁 ──────────────────────────────────────
+if auto_sync:
+    @st.fragment(run_every=_AUTO_CHECK_SECONDS)
+    def _watch_folder():
+        if folder_signature(st.session_state.get("data_dir", DEFAULT_DATA_DIR)) != st.session_state.get("_data_sig"):
+            st.rerun(scope="app")
+
+    with st.sidebar:
+        _watch_folder()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 未上傳資料 — Landing 畫面
 # ─────────────────────────────────────────────────────────────────────────────
 
-if not error_files:
+if not _error_sig and not _memory_only_error:
     st.markdown("""
     <div style="
         background: #FFFFFF;
@@ -443,10 +519,10 @@ if not error_files:
         box-shadow: 0 2px 12px rgba(0,0,0,0.04);
     ">
         <div style="font-size: 3.5rem; margin-bottom: 16px; opacity: 0.6;">📤</div>
-        <h2 style="color: #1E293B; font-size: 1.3rem; margin: 0 0 8px 0;">尚未上傳分析資料</h2>
-        <p style="color: #64748B; font-size: 0.92rem; max-width: 420px; margin: 0 auto 20px auto;">
-            請從左側面板上傳調劑錯誤 Excel 檔案（每月一檔或合併檔皆可），
-            系統將自動解析並呈現各項分析結果。
+        <h2 style="color: #1E293B; font-size: 1.3rem; margin: 0 0 8px 0;">同步資料夾內還沒有資料</h2>
+        <p style="color: #64748B; font-size: 0.92rem; max-width: 460px; margin: 0 auto 20px auto;">
+            把調劑錯誤 Excel 存進左側的同步資料夾（每月一檔或合併檔皆可），
+            或從左側上傳一次（會自動存入資料夾）。之後有新檔案放進資料夾，統計會自動更新。
         </p>
         <div style="
             display: flex;
@@ -463,6 +539,10 @@ if not error_files:
             <span style="background:#EFF6FF; color:#1E3A8A; border:1px solid #BFDBFE;
                          border-radius:8px; padding:7px 16px; font-size:0.85rem; font-weight:500;">
                 💊 藥品組合
+            </span>
+            <span style="background:#EFF6FF; color:#1E3A8A; border:1px solid #BFDBFE;
+                         border-radius:8px; padding:7px 16px; font-size:0.85rem; font-weight:500;">
+                📆 年度高風險藥品
             </span>
             <span style="background:#EFF6FF; color:#1E3A8A; border:1px solid #BFDBFE;
                          border-radius:8px; padding:7px 16px; font-size:0.85rem; font-weight:500;">
@@ -498,15 +578,15 @@ if not error_files:
 # 資料讀取（快取）
 # ─────────────────────────────────────────────────────────────────────────────
 
-# UploadedFile.read() 是一次性的，在快取函式外先讀成 bytes，
-# 這樣 st.cache_data 才能正確以內容做快取鍵。
-_error_files_data = [(f.name, f.read()) for f in error_files]
-_med_files_data   = [(f.name, f.read()) for f in med_files] if med_files else []
-
-
 @st.cache_data(show_spinner="載入並前處理調劑錯誤資料中…")
-def _load_raw(files_data):
-    return load_from_uploaded_files(files_data)
+def _load_from_folder(error_sig, memory_files):
+    """error_sig 含 (路徑, 修改時間, 大小)，檔案有任何變動快取就會失效、自動重讀。"""
+    paths = [p for p, _, _ in error_sig]
+    for name, data in memory_files:
+        buf = io.BytesIO(data)
+        buf.name = name
+        paths.append(buf)
+    return load_error_files_safely(paths)
 
 
 @st.cache_data(show_spinner="建立分析時間區間中…")
@@ -515,17 +595,27 @@ def _build_windows(df_all, end_period):
 
 
 @st.cache_data(show_spinner="載入處方量資料中…")
-def _load_medication(files_data, df_opd_all):
-    medication_df = preprocess_medication_from_buffers(files_data)
-    return build_opd_error_rate(df_opd_all, medication_df)
+def _load_medication(med_sig, memory_files, df_opd_all):
+    file_list = [p for p, _, _ in med_sig]
+    for name, data in memory_files:
+        buf = io.BytesIO(data)
+        buf.name = name
+        file_list.append(buf)
+    return build_opd_error_rate(df_opd_all, _parse_medication_files(file_list))
 
 
 # ── Step 1：讀取原始資料 ──────────────────────────────────────────────────────
 try:
-    df_all, df_ud_all, df_opd_all = _load_raw(_error_files_data)
+    df_all, df_ud_all, df_opd_all, _failed_files = _load_from_folder(_error_sig, _memory_only_error)
 except Exception as e:
     st.error(f"資料載入失敗：{e}")
     st.stop()
+
+_n_files = len(_error_sig) + len(_memory_only_error)
+if _failed_files:
+    st.warning("以下檔案無法讀取，已略過（若檔案正在複製中，稍後會自動重試）：\n\n" +
+               "\n".join(f"- {n}：{msg}" for n, msg in _failed_files))
+    _n_files -= len(_failed_files)
 
 date_min = df_all["開藥日"].min().date()
 date_max = df_all["開藥日"].max().date()
@@ -572,7 +662,7 @@ st.markdown(f"""
     <div>
         <strong style="color: #14532d; font-size: 0.95rem;">資料載入成功</strong>
         <div style="color: #166534; font-size: 0.84rem; margin-top: 3px;">
-            已載入 <strong>{len(error_files)}</strong> 個檔案，共
+            已同步 <strong>{_n_files}</strong> 個檔案，共
             <strong>{len(df_all):,}</strong> 筆記錄 &nbsp;｜&nbsp;
             日期範圍：<strong>{date_min}</strong> ～ <strong>{date_max}</strong>
             &nbsp;｜&nbsp; 分析截止：<strong>{end_period}</strong>，
@@ -681,9 +771,10 @@ _SEARCH_DETAIL_COL_CONFIG = {
 # 導覽頁籤
 # ─────────────────────────────────────────────────────────────────────────────
 
-tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
+tab1, tab2, tab_year, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
     "📈 月趨勢",
     "💊 藥品組合",
+    "📆 年度高風險藥品",
     "👤 新人錯誤",
     "📅 星期分析",
     "❗ 錯誤原因",
@@ -774,6 +865,128 @@ with tab2:
     except Exception as e:
         logger.error("Tab 2 (藥品組合) 處理失敗：%s", e, exc_info=True)
         st.warning("工作表【藥品組合】格式不符或無資料，已自動跳過處理。")
+
+
+# ── Tab：年度高風險藥品（錯誤率最高的藥 / 管4 組合） ───────────────────────────
+_YEAR_DRUG_COL_CONFIG = {
+    "藥品代碼": st.column_config.TextColumn("藥品代碼", width="small"),
+    "藥品名稱": st.column_config.TextColumn("藥品名稱", width="medium"),
+    "涉及錯誤筆數": st.column_config.NumberColumn("涉及錯誤筆數", format="%d 筆"),
+    "錯誤率": st.column_config.ProgressColumn(
+        "錯誤率", format="percent", min_value=0, max_value=1,
+        help="該藥涉及的錯誤筆數 ÷ 期間全部錯誤筆數"),
+    "應給此藥卻配錯": st.column_config.NumberColumn("應給此藥卻配錯", help="此藥是「對的藥品」"),
+    "誤給成此藥": st.column_config.NumberColumn("誤給成此藥", help="此藥是「錯的藥品」"),
+    "數量錯": st.column_config.NumberColumn("數量錯", help="對錯藥品相同（數量錯）"),
+}
+_C4_COL_CONFIG = {
+    "藥品A": st.column_config.TextColumn("藥品 A", width="medium"),
+    "藥品B": st.column_config.TextColumn("藥品 B", width="medium"),
+    "錯誤次數": st.column_config.NumberColumn("錯誤次數", format="%d 次"),
+    "A配成B": st.column_config.NumberColumn("A 配成 B", help="應給 A，給成 B"),
+    "B配成A": st.column_config.NumberColumn("B 配成 A", help="應給 B，給成 A"),
+    "佔管4組合錯誤": st.column_config.ProgressColumn(
+        "錯誤率（佔管4組合）", format="percent", min_value=0, max_value=1,
+        help="該組合次數 ÷ 期間內所有「管4 ⇄ 管4」配錯次數"),
+    "佔全部錯誤": st.column_config.NumberColumn(
+        "佔全部錯誤", format="percent", help="該組合次數 ÷ 期間全部錯誤筆數"),
+}
+
+
+@st.cache_data
+def _year_excel(top_df, c4_df, label):
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        top_df.to_excel(w, sheet_name="錯誤率最高藥品", index=False)
+        c4_df.to_excel(w, sheet_name="管4配錯組合", index=False)
+    return buf.getvalue()
+
+
+with tab_year:
+    try:
+        _last_m = df_all["開藥日"].max().to_period("M")
+        _years = sorted(df_all["開藥日"].dt.year.unique().tolist(), reverse=True)
+        _opt_roll = f"最近 12 個月（{(_last_m - 11).strftime('%Y-%m')} ～ {_last_m.strftime('%Y-%m')}）"
+        _period_opts = [_opt_roll] + [f"{y} 年全年" for y in _years]
+
+        with st.container(border=True):
+            _c1, _c2 = st.columns([3, 1])
+            with _c1:
+                _period_sel = st.selectbox("統計期間", _period_opts, index=0, key="year_period")
+            with _c2:
+                _top_n = st.number_input("顯示前幾名", min_value=5, max_value=50, value=15, step=5,
+                                         key="year_topn")
+
+        if _period_sel == _opt_roll:
+            _df_year, _p_start, _p_end = slice_period(df_all, months=12)
+        else:
+            _df_year, _p_start, _p_end = slice_year(df_all, int(_period_sel[:4]))
+        _period_label = f"{_p_start.strftime('%Y-%m')}～{_p_end.strftime('%Y-%m')}"
+
+        _top_drugs, _total_year = get_top_error_drugs(_df_year, top_n=int(_top_n))
+        _c4_pairs, _c4_sum = get_controlled4_pair_errors(_df_year)
+
+        # ── 錯誤率最高的藥 ────────────────────────────────────────────────
+        with st.container(border=True):
+            _section_title(
+                "🏆", f"錯誤率最高的藥品（{_period_label}）",
+                f"期間共 {_total_year:,} 筆錯誤。錯誤率 = 該藥涉及的錯誤筆數 ÷ 期間全部錯誤筆數；"
+                "一筆錯誤同時涉及對、錯兩種藥，因此各藥加總會超過 100%。",
+            )
+            if _top_drugs.empty:
+                st.info("此期間沒有錯誤紀錄。")
+            else:
+                _g1, _ = st.columns([3, 1])
+                with _g1:
+                    _show(plot_top_error_drugs(_top_drugs, font_prop,
+                                               title=f"錯誤率最高的藥品 Top {len(_top_drugs)}"))
+                st.dataframe(
+                    _top_drugs,
+                    column_config=_YEAR_DRUG_COL_CONFIG,
+                    use_container_width=True,
+                    hide_index=True,
+                    height=min(36 * len(_top_drugs) + 40, 640),
+                )
+
+        # ── 4 級管制藥品配錯組合 ──────────────────────────────────────────
+        with st.container(border=True):
+            _section_title(
+                "🔒", f"4 級管制藥品配錯組合（{_period_label}）",
+                "「對的藥品」與「錯的藥品」名稱都含「管4」才列入；A→B 與 B→A 視為同一組合，排除數量錯。",
+            )
+            _k1, _k2, _k3, _k4 = st.columns(4)
+            _k1.metric("管4 ⇄ 管4 配錯", f"{_c4_sum['管4組合錯誤']} 次")
+            _k2.metric("佔全部錯誤",
+                       f"{_c4_sum['管4組合錯誤'] / _c4_sum['全部錯誤']:.2%}" if _c4_sum["全部錯誤"] else "—")
+            _k3.metric("配錯組合數", f"{len(_c4_pairs)} 組")
+            _k4.metric("涉及管4的錯誤（任一邊）", f"{_c4_sum['涉及管4錯誤']} 筆",
+                       help=f"其中管4 數量錯 {_c4_sum['管4數量錯']} 筆")
+
+            if _c4_pairs.empty:
+                st.info("此期間沒有兩邊都是 4 級管制藥品的配錯紀錄。")
+            else:
+                _h1, _ = st.columns([3, 1])
+                with _h1:
+                    _show(plot_controlled4_pairs(_c4_pairs.head(int(_top_n)), font_prop))
+                st.dataframe(
+                    _c4_pairs[["藥品A", "藥品B", "錯誤次數", "A配成B", "B配成A",
+                               "佔管4組合錯誤", "佔全部錯誤", "Dispensing Error", "Near Miss",
+                               "門診", "住院", "急診"]],
+                    column_config=_C4_COL_CONFIG,
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+        st.download_button(
+            f"⬇ 下載年度統計（{_period_label}）.xlsx",
+            data=_year_excel(_top_drugs, _c4_pairs, _period_label),
+            file_name=f"年度高風險藥品_{_period_label.replace('～', '_')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
+    except Exception as e:
+        logger.error("Tab 年度高風險藥品 處理失敗：%s", e, exc_info=True)
+        st.warning(f"年度統計處理失敗：{e}")
 
 
 # ── Tab 3：新人錯誤 ───────────────────────────────────────────────────────────
@@ -924,7 +1137,7 @@ with tab5:
 
 # ── Tab 6：處方量分析 ─────────────────────────────────────────────────────────
 with tab6:
-    if not med_files:
+    if not _med_sig and not _memory_only_med:
         st.markdown("""
         <div style="
             background: #FFFFFF;
@@ -937,13 +1150,14 @@ with tab6:
             <div style="font-size: 2.5rem; margin-bottom: 12px; opacity: 0.5;">📊</div>
             <h3 style="color: #475569; margin: 0 0 8px 0; font-size: 1rem;">尚未上傳處方量資料</h3>
             <p style="color: #94A3B8; font-size: 0.84rem; max-width: 360px; margin: 0 auto;">
-                請從左側面板上傳「處方量 & 達成率資料」以啟用此頁面的分析功能。
+                請將處方量 Excel 放進同步資料夾的「MedicationSummary」子資料夾，
+                或從左側上傳一次，即可啟用此頁面的分析功能。
             </p>
         </div>
         """, unsafe_allow_html=True)
     else:
         try:
-            merged = _load_medication(_med_files_data, df_opd_all)
+            merged = _load_medication(_med_sig, _memory_only_med, df_opd_all)
         except Exception as e:
             st.error(f"處方量資料載入失敗：{e}")
             merged = None
