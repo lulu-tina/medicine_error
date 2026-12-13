@@ -30,3 +30,6 @@ content/
 # Claude Code internal memory & logs
 .claude/
 streamlit_log.txt
+
+# 站台設定（各電腦路徑不同）
+settings.json

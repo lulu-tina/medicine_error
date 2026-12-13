@@ -76,6 +76,13 @@ def preprocess_excel(file):
 
     df["錯誤類型"] = df["錯誤類型"].replace("", np.nan).fillna("數量錯")
 
+    # 錯誤狀態寫法統一（系統匯出為 "Near-Miss"，程式內統一用 "Near Miss"）
+    df["錯誤狀態"] = (
+        df["錯誤狀態"].astype("string").str.strip()
+        .str.replace(r"(?i)^near[\s\-_]*miss$", "Near Miss", regex=True)
+        .str.replace(r"(?i)^dispensing[\s\-_]*error$", "Dispensing Error", regex=True)
+    )
+
     # 藥品組合（排序後的 tuple，使 A↔B = B↔A）
     df["藥品組合"] = df.apply(
         lambda row: tuple(sorted([str(row["對的藥品代碼"]), str(row["錯的藥品代碼"])]))
@@ -109,10 +116,11 @@ def _dedupe_across_files(frames):
     df = pd.concat(tagged, ignore_index=True)
 
     key_cols = [c for c in df.columns if c not in ("_file_idx", "藥品組合")]
-    key = df[key_cols].astype(str).agg("\x1f".join, axis=1)
-    df["_occ"] = df.groupby([key, df["_file_idx"]]).cumcount()
+    # 以雜湊值當作整列的比對鍵（可處理空白儲存格 / NaN，不受 pandas 版本影響）
+    key = pd.util.hash_pandas_object(df[key_cols].astype("string").fillna(""), index=False)
+    df["_occ"] = df.groupby([key.values, df["_file_idx"].values]).cumcount()
     before = len(df)
-    df = df[~pd.DataFrame({"k": key, "o": df["_occ"]}).duplicated()]
+    df = df[~pd.DataFrame({"k": key.values, "o": df["_occ"].values}).duplicated().values]
     removed = before - len(df)
     return df.drop(columns=["_file_idx", "_occ"]).reset_index(drop=True), removed
 
@@ -140,8 +148,31 @@ def _concat_results(results):
 
 _PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# 同步資料夾：可用環境變數 MED_ERROR_DATA_DIR 指到共用磁碟 / OneDrive 資料夾
-DEFAULT_DATA_DIR = os.environ.get("MED_ERROR_DATA_DIR") or os.path.join(_PROJECT_DIR, "00_input")
+SETTINGS_FILE = os.path.join(_PROJECT_DIR, "settings.json")
+
+
+def _resolve_data_dir():
+    """
+    同步資料夾的決定順序（全站共用，不是每個使用者各自設定）：
+      1. 環境變數 MED_ERROR_DATA_DIR
+      2. 專案資料夾內 settings.json 的 "data_dir"
+      3. 專案資料夾內的 00_input/
+    """
+    env = os.environ.get("MED_ERROR_DATA_DIR")
+    if env:
+        return env
+    try:
+        import json
+        with open(SETTINGS_FILE, encoding="utf-8") as fh:
+            val = (json.load(fh).get("data_dir") or "").strip()
+        if val:
+            return os.path.expandvars(os.path.expanduser(val))
+    except (OSError, ValueError):
+        pass
+    return os.path.join(_PROJECT_DIR, "00_input")
+
+
+DEFAULT_DATA_DIR = _resolve_data_dir()
 MEDICATION_SUBDIR = "MedicationSummary"
 DATA_EXTS = (".xlsx", ".csv")
 

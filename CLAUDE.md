@@ -38,7 +38,7 @@ Dependencies: `pandas`, `numpy`, `matplotlib`, `seaborn`, `openpyxl`
 
 ## Auto-sync (Streamlit app)
 
-- The app reads every `.xlsx` / `.csv` in the sync folder (default `00_input/`, override with env `MED_ERROR_DATA_DIR` or the sidebar path). Prescription-volume files go in its `MedicationSummary/` subfolder.
+- The app reads every `.xlsx` / `.csv` in the sync folder, shared by all users: env `MED_ERROR_DATA_DIR` > `settings.json` "data_dir" (git-ignored; copy `settings.example.json`) > `00_input/`. `start_server.bat` serves it on the LAN (port 8501). Prescription-volume files go in its `MedicationSummary/` subfolder.
 - Loading is cached on the folder signature (path, mtime, size); a `st.fragment(run_every=30)` watcher reruns the app when files are added, changed or removed. Excel lock files (`~$*.xlsx`) are ignored.
 - Files uploaded in the sidebar are saved into the sync folder (same name + different content = overwrite).
 - Records duplicated across files (e.g. a merged half-year file plus a single-month file) are de-duplicated in `_dedupe_across_files`.

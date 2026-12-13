@@ -449,7 +449,7 @@ def _code_name_map(df):
 
 _TOP_DRUG_COLS = [
     "藥品代碼", "藥品名稱", "涉及錯誤筆數", "錯誤率",
-    "應給此藥卻配錯", "誤給成此藥", "數量錯",
+    "應給此藥卻配錯", "誤給成此藥", "數量劑量錯",
     "Dispensing Error", "Near Miss", "門診", "住院", "急診",
 ]
 
@@ -461,7 +461,7 @@ def get_top_error_drugs(df, top_n=20):
     資料只有錯誤紀錄、沒有各藥品的總調劑量，因此錯誤率定義為：
         錯誤率 = 該藥品涉及的錯誤筆數 ÷ 期間內全部錯誤筆數
     一筆錯誤會同時涉及「對的藥」與「錯的藥」兩個藥品，所以各藥錯誤率加總會超過 100%。
-    同一筆紀錄中對錯藥相同（數量錯）只算一次。
+    同一筆紀錄中對錯藥相同或沒有錯的藥（數量錯 / 劑量錯）只算一次。
 
     回傳 (DataFrame, 期間總錯誤筆數)。
     """
@@ -473,11 +473,12 @@ def get_top_error_drugs(df, top_n=20):
     d["_rid"] = d.index
     r_code = d["對的藥品代碼"].astype("string")
     w_code = d["錯的藥品代碼"].astype("string")
-    same = (r_code == w_code).fillna(False)
+    # 錯的藥品代碼空白 = 數量錯 / 劑量錯（沒有拿錯藥），與對錯代碼相同一樣處理
+    same = (r_code == w_code).fillna(False) | w_code.isna()
 
     right = d[r_code.notna()].assign(
         代碼=r_code[r_code.notna()].astype(str),
-        角色=np.where(same[r_code.notna()], "數量錯", "應給此藥卻配錯"),
+        角色=np.where(same[r_code.notna()], "數量劑量錯", "應給此藥卻配錯"),
     )
     wrong = d[w_code.notna() & ~same].assign(
         代碼=w_code[w_code.notna() & ~same].astype(str), 角色="誤給成此藥",
@@ -543,7 +544,7 @@ def get_controlled4_pair_errors(df):
     same = r_code == w_code
 
     summary["涉及管4錯誤"] = int((r4 | w4).sum())
-    summary["管4數量錯"] = int((r4 & w4 & same).sum())
+    summary["管4數量錯"] = int((r4 & ((w4 & same) | df["錯的藥品代碼"].isna())).sum())
 
     c4 = df[r4 & w4 & ~same & df["藥品組合"].notna()].copy()
     summary["管4組合錯誤"] = len(c4)

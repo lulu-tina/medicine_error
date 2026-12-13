@@ -409,17 +409,17 @@ with st.sidebar:
     st.markdown("---")
 
     st.markdown("**🔄 自動同步資料夾**")
-    data_dir = st.text_input(
-        "同步資料夾路徑",
-        value=st.session_state.get("data_dir", DEFAULT_DATA_DIR),
-        help=(
-            "把每月的調劑錯誤 Excel 直接存進這個資料夾，系統會自動偵測並更新統計。\n\n"
-            f"處方量檔請放在子資料夾「{MEDICATION_SUBDIR}」。\n\n"
-            "預設值可用環境變數 MED_ERROR_DATA_DIR 設定（例如指到共用磁碟或 OneDrive）。"
-        ),
-        label_visibility="collapsed",
-    ).strip()
+    data_dir = DEFAULT_DATA_DIR
     st.session_state["data_dir"] = data_dir
+    st.markdown(
+        f"<div style='font-size:0.76rem; color:#475569; background:#F1F5F9; border-radius:6px; "
+        f"padding:6px 8px; word-break:break-all;'>{data_dir}</div>",
+        unsafe_allow_html=True,
+        help=(
+            "所有使用者共用同一個資料夾，由管理者在專案資料夾的 settings.json 設定（data_dir）。\n\n"
+            f"處方量檔請放在子資料夾「{MEDICATION_SUBDIR}」。"
+        ),
+    )
     auto_sync = st.toggle(
         f"每 {_AUTO_CHECK_SECONDS} 秒自動檢查新檔", value=True,
         help="開啟時，資料夾內檔案有新增、修改或刪除會自動重新計算，不需重新整理頁面。",
@@ -877,7 +877,7 @@ _YEAR_DRUG_COL_CONFIG = {
         help="該藥涉及的錯誤筆數 ÷ 期間全部錯誤筆數"),
     "應給此藥卻配錯": st.column_config.NumberColumn("應給此藥卻配錯", help="此藥是「對的藥品」"),
     "誤給成此藥": st.column_config.NumberColumn("誤給成此藥", help="此藥是「錯的藥品」"),
-    "數量錯": st.column_config.NumberColumn("數量錯", help="對錯藥品相同（數量錯）"),
+    "數量劑量錯": st.column_config.NumberColumn("數量/劑量錯", help="沒有拿錯藥，是數量或劑量錯"),
 }
 _C4_COL_CONFIG = {
     "藥品A": st.column_config.TextColumn("藥品 A", width="medium"),
@@ -960,7 +960,7 @@ with tab_year:
                        f"{_c4_sum['管4組合錯誤'] / _c4_sum['全部錯誤']:.2%}" if _c4_sum["全部錯誤"] else "—")
             _k3.metric("配錯組合數", f"{len(_c4_pairs)} 組")
             _k4.metric("涉及管4的錯誤（任一邊）", f"{_c4_sum['涉及管4錯誤']} 筆",
-                       help=f"其中管4 數量錯 {_c4_sum['管4數量錯']} 筆")
+                       help=f"其中管4 數量/劑量錯 {_c4_sum['管4數量錯']} 筆")
 
             if _c4_pairs.empty:
                 st.info("此期間沒有兩邊都是 4 級管制藥品的配錯紀錄。")
