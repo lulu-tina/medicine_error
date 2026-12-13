@@ -332,18 +332,50 @@ def plot_prescription_scatter(merged, font_prop):
 # 年度統計
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _wrap(name, width=34):
+    """長藥名換行顯示（不截斷）。CJK 字元以 2 個寬度計算。"""
+    import textwrap
+    name = str(name)
+    if sum(2 if ord(c) > 0x2E80 else 1 for c in name) <= width:
+        return name
+    # 以空白斷行；無空白的超長字串再硬切
+    lines, cur, cur_w = [], "", 0
+    for tok in name.split():
+        w = sum(2 if ord(c) > 0x2E80 else 1 for c in tok) + (1 if cur else 0)
+        if cur and cur_w + w > width:
+            lines.append(cur)
+            cur, cur_w = tok, w - 1
+        else:
+            cur = f"{cur} {tok}" if cur else tok
+            cur_w += w
+    if cur:
+        lines.append(cur)
+    out = []
+    for ln in lines:
+        out.extend(textwrap.wrap(ln, width) or [ln])
+    return "\n".join(out)
+
+
 def _hbar(labels, values, annotations, title, xlabel, font_prop, color):
     n = len(labels)
-    fig, ax = plt.subplots(figsize=(9, max(2.2, 0.42 * n + 1.0)))
-    y = range(n)
-    ax.barh(list(y), values, color=color, height=0.6)
-    ax.set_yticks(list(y))
-    ax.set_yticklabels(labels, fontproperties=font_prop, fontsize=9)
-    ax.invert_yaxis()
+    n_lines = [str(l).count("\n") + 1 for l in labels]
+    slot = [0.30 * k + 0.32 for k in n_lines]          # 每列高度依行數調整
+    centers, y = [], 0.0
+    for h in slot:
+        centers.append(y + h / 2)
+        y += h
+    fig_h = max(2.4, y + 1.3)
+    fig, ax = plt.subplots(figsize=(12, fig_h))
+    bar_h = [min(0.55, h * 0.7) for h in slot]
+    ax.barh(centers, values, color=color, height=bar_h)
+    ax.set_yticks(centers)
+    ax.set_yticklabels(labels, fontproperties=font_prop, fontsize=9.5, linespacing=1.15)
+    ax.set_ylim(y, 0)
     vmax = max(values) if len(values) else 1
-    for i, (v, txt) in enumerate(zip(values, annotations)):
-        ax.text(v + vmax * 0.01, i, txt, va="center", fontsize=8.5, fontproperties=font_prop)
-    ax.set_xlim(0, vmax * 1.22)
+    for c, v, txt in zip(centers, values, annotations):
+        ax.text(v + vmax * 0.01, c, txt, va="center", fontsize=9, fontproperties=font_prop)
+    ax.set_xlim(0, vmax * 1.35)
+    ax.xaxis.set_major_locator(plt.MaxNLocator(integer=True))
     ax.set_title(title, fontproperties=font_prop)
     ax.set_xlabel(xlabel, fontproperties=font_prop)
     ax.spines[["top", "right"]].set_visible(False)
@@ -352,14 +384,9 @@ def _hbar(labels, values, annotations, title, xlabel, font_prop, color):
     return fig
 
 
-def _short(name, n=34):
-    name = str(name)
-    return name if len(name) <= n else name[: n - 1] + "…"
-
-
 def plot_top_error_drugs(top_df, font_prop, title="錯誤率最高的藥品", save_path=None):
     """錯誤率最高藥品橫條圖（輸入為 analysis.get_top_error_drugs 結果）。回傳 Figure。"""
-    labels = [_short(n) for n in top_df["藥品名稱"]]
+    labels = [_wrap(n) for n in top_df["藥品名稱"]]
     ann = [f"{c} 筆 ({r:.1%})" for c, r in zip(top_df["涉及錯誤筆數"], top_df["錯誤率"])]
     fig = _hbar(labels, top_df["涉及錯誤筆數"].tolist(), ann, title,
                 "涉及錯誤筆數", font_prop, "#2563eb")
@@ -369,10 +396,15 @@ def plot_top_error_drugs(top_df, font_prop, title="錯誤率最高的藥品", sa
     return fig
 
 
-def plot_controlled4_pairs(pairs_df, font_prop, title="4 級管制藥品配錯組合", save_path=None):
+def plot_controlled4_pairs(pairs_df, font_prop, title="4 級管制藥品配錯組合（A⇄B 合併計算）", save_path=None):
     """管4 組合錯誤橫條圖（輸入為 analysis.get_controlled4_pair_errors 結果）。回傳 Figure。"""
-    labels = [f"{_short(a, 22)} ⇄ {_short(b, 22)}" for a, b in zip(pairs_df["藥品A"], pairs_df["藥品B"])]
-    ann = [f"{c} 次 ({r:.1%})" for c, r in zip(pairs_df["錯誤次數"], pairs_df["佔管4組合錯誤"])]
+    # 一列 = 一組藥品組合（A→B 與 B→A 已合併），依合計次數排序
+    labels = [f"{_wrap(a, 40)}\n⇄ {_wrap(b, 38)}" for a, b in zip(pairs_df["藥品A"], pairs_df["藥品B"])]
+    ann = [
+        f"{c} 次 ({r:.1%})｜A→B {ab}、B→A {ba}"
+        for c, r, ab, ba in zip(pairs_df["錯誤次數"], pairs_df["佔管4組合錯誤"],
+                                pairs_df["A配成B"], pairs_df["B配成A"])
+    ]
     fig = _hbar(labels, pairs_df["錯誤次數"].tolist(), ann, title,
                 "錯誤次數", font_prop, "#b91c1c")
     if save_path:

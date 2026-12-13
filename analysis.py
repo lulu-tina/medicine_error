@@ -551,11 +551,20 @@ def get_controlled4_pair_errors(df):
     if c4.empty:
         return pd.DataFrame(columns=_C4_COLS), summary
 
-    c4["_x"] = c4["藥品組合"].map(lambda p: p[0])
-    c4["_y"] = c4["藥品組合"].map(lambda p: p[1])
-    c4["_xy"] = c4["對的藥品代碼"].astype(str) == c4["_x"]
+    # 以「藥名」組成不分方向的組合鍵：同一藥品即使有不同代碼也會合併在同一組
+    _norm = lambda s: s.astype(str).str.replace(r"\s+", " ", regex=True).str.strip()
+    c4["_rn"] = _norm(c4["對的藥品"])
+    c4["_wn"] = _norm(c4["錯的藥品"])
+    c4 = c4[c4["_rn"] != c4["_wn"]]
+    summary["管4組合錯誤"] = len(c4)
+    if c4.empty:
+        return pd.DataFrame(columns=_C4_COLS), summary
+    c4["_x"] = np.where(c4["_rn"] < c4["_wn"], c4["_rn"], c4["_wn"])
+    c4["_y"] = np.where(c4["_rn"] < c4["_wn"], c4["_wn"], c4["_rn"])
+    c4["_pair"] = c4["_x"] + "\x1f" + c4["_y"]
+    c4["_xy"] = c4["_rn"] == c4["_x"]
 
-    g = c4.groupby("藥品組合")
+    g = c4.groupby("_pair")
     out = pd.DataFrame({
         "錯誤次數": g.size(),
         "_x": g["_x"].first(),
@@ -564,22 +573,25 @@ def get_controlled4_pair_errors(df):
     })
     out["_n_yx"] = out["錯誤次數"] - out["_n_xy"]
     for part in ["錯誤狀態", "扣庫別"]:
-        out = out.join(c4.groupby(["藥品組合", part]).size().unstack(fill_value=0))
+        out = out.join(c4.groupby(["_pair", part]).size().unstack(fill_value=0))
     for c in ["Dispensing Error", "Near Miss", "門診", "住院", "急診"]:
         if c not in out.columns:
             out[c] = 0
     out = out.fillna(0)
 
-    # 以較常見的方向決定 A / B
+    # 以較常見的方向決定 A / B（A = 較常「應給卻被配錯」的藥）
     swap = out["_n_yx"] > out["_n_xy"]
-    out["藥品A代碼"] = np.where(swap, out["_y"], out["_x"])
-    out["藥品B代碼"] = np.where(swap, out["_x"], out["_y"])
+    out["藥品A"] = np.where(swap, out["_y"], out["_x"])
+    out["藥品B"] = np.where(swap, out["_x"], out["_y"])
     out["A配成B"] = np.where(swap, out["_n_yx"], out["_n_xy"])
     out["B配成A"] = np.where(swap, out["_n_xy"], out["_n_yx"])
 
-    names = _code_name_map(c4)
-    out["藥品A"] = out["藥品A代碼"].map(names)
-    out["藥品B"] = out["藥品B代碼"].map(names)
+    name_codes = pd.concat([
+        c4[["_rn", "對的藥品代碼"]].set_axis(["n", "c"], axis=1),
+        c4[["_wn", "錯的藥品代碼"]].set_axis(["n", "c"], axis=1),
+    ]).dropna().astype(str).groupby("n")["c"].agg(lambda x: "/".join(sorted(set(x))))
+    out["藥品A代碼"] = out["藥品A"].map(name_codes)
+    out["藥品B代碼"] = out["藥品B"].map(name_codes)
     out["佔管4組合錯誤"] = out["錯誤次數"] / len(c4)
     out["佔全部錯誤"] = out["錯誤次數"] / total_all
     for c in ["錯誤次數", "A配成B", "B配成A", "Dispensing Error", "Near Miss", "門診", "住院", "急診"]:
