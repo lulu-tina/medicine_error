@@ -33,3 +33,6 @@ streamlit_log.txt
 
 # 站台設定（各電腦路徑不同）
 settings.json
+
+# Streamlit 金鑰 — NEVER commit
+.streamlit/secrets.toml

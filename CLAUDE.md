@@ -36,6 +36,12 @@ Dependencies: `pandas`, `numpy`, `matplotlib`, `seaborn`, `openpyxl`
 - `content/` — output directory for saved charts (`trend.png`, `bar.png`)
 - `merged.xlsx`, `test.xlsx`, `try.xlsx` — intermediate/debug exports
 
+## Storage & cloud deployment
+
+- `storage.py`: `LocalStorage` (folder) or `GitHubStorage` (private repo via Contents API), chosen by `make_storage(st.secrets, ...)`: a `[github_storage]` secrets section → GitHub, else local. See `DEPLOY.md`.
+- `upload_password` secret gates upload/delete in the sidebar; viewing is open.
+- File list is cached 15 s across sessions (`_list_all_files`); data loading is cached on the (name, version) list.
+
 ## Auto-sync (Streamlit app)
 
 - The app reads every `.xlsx` / `.csv` in the sync folder, shared by all users: env `MED_ERROR_DATA_DIR` > `settings.json` "data_dir" (git-ignored; copy `settings.example.json`) > `00_input/`. `start_server.bat` serves it on the LAN (port 8501). Prescription-volume files go in its `MedicationSummary/` subfolder.

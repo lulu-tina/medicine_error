@@ -221,7 +221,7 @@ def load_error_files_safely(paths):
         try:
             results.append(preprocess_excel(p))
         except Exception as e:  # noqa: BLE001
-            failed.append((os.path.basename(str(p)), str(e)))
+            failed.append((os.path.basename(str(getattr(p, "name", p))), str(e)))
     if not results:
         raise FileNotFoundError("沒有任何可讀取的調劑錯誤檔案")
     return (*_concat_results(results), failed)

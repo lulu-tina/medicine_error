@@ -6,6 +6,7 @@
     streamlit run app.py
 """
 import base64
+import hmac
 import io
 import logging
 import os
@@ -26,16 +27,12 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 from data_processing import (
     DEFAULT_DATA_DIR,
-    MEDICATION_SUBDIR,
     _parse_medication_files,
     build_opd_error_rate,
     build_quarterly_windows,
-    folder_signature,
     load_error_files_safely,
-    load_from_uploaded_files,
-    preprocess_medication_from_buffers,
-    save_uploaded_to_folder,
 )
+from storage import MEDICATION_SUBDIR, make_storage
 from analysis import (
     calc_error_reason_trend,
     calc_monthly_error_rate,
@@ -397,117 +394,179 @@ font_prop = setup_font(BASE_DIR)
 
 _AUTO_CHECK_SECONDS = 30
 
+
+@st.cache_resource
+def _get_storage():
+    """Streamlit Cloud 的 Secrets 有 [github_storage] → 私人 GitHub repo；否則 → 本機資料夾。"""
+    return make_storage(st.secrets, DEFAULT_DATA_DIR)
+
+
+_store = _get_storage()
+
+
+def _secret(key, default=None):
+    try:
+        return st.secrets.get(key, default)
+    except Exception:  # noqa: BLE001 — 本機沒有 secrets.toml
+        return default
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def _list_all_files():
+    """所有使用者共用 15 秒快取，避免每個分頁都去問 GitHub。"""
+    return (_store.list_files(), _store.list_files(MEDICATION_SUBDIR))
+
+
+def _refresh_file_list():
+    _list_all_files.clear()
+
+
 with st.sidebar:
     st.markdown("""
     <div style="text-align: center; padding: 4px 0 16px 0;">
         <div style="font-size: 2rem; margin-bottom: 4px;">📁</div>
         <h2 style="margin: 0; font-size: 1rem; color: #1E3A8A;">資料管理中心</h2>
-        <p style="margin: 4px 0 0 0; color: #94A3B8; font-size: 0.78rem;">新檔放進同步資料夾即自動更新</p>
+        <p style="margin: 4px 0 0 0; color: #94A3B8; font-size: 0.78rem;">上傳新檔後所有人的畫面都會自動更新</p>
     </div>
     """, unsafe_allow_html=True)
 
     st.markdown("---")
 
-    st.markdown("**🔄 自動同步資料夾**")
-    data_dir = DEFAULT_DATA_DIR
-    st.session_state["data_dir"] = data_dir
+    st.markdown("**☁️ 資料儲存位置**" if _store.kind == "github" else "**🔄 自動同步資料夾**")
     st.markdown(
         f"<div style='font-size:0.76rem; color:#475569; background:#F1F5F9; border-radius:6px; "
-        f"padding:6px 8px; word-break:break-all;'>{data_dir}</div>",
+        f"padding:6px 8px; word-break:break-all;'>{_store.label}</div>",
         unsafe_allow_html=True,
         help=(
-            "所有使用者共用同一個資料夾，由管理者在專案資料夾的 settings.json 設定（data_dir）。\n\n"
-            f"處方量檔請放在子資料夾「{MEDICATION_SUBDIR}」。"
+            "所有使用者共用同一份資料。"
+            + ("檔案保存在管理者設定的私人 GitHub repo。" if _store.kind == "github"
+               else "本機模式：路徑由專案資料夾的 settings.json（data_dir）設定。")
         ),
     )
     auto_sync = st.toggle(
         f"每 {_AUTO_CHECK_SECONDS} 秒自動檢查新檔", value=True,
-        help="開啟時，資料夾內檔案有新增、修改或刪除會自動重新計算，不需重新整理頁面。",
+        help="有人上傳、覆蓋或刪除檔案時，畫面會自動重新計算，不需重新整理頁面。",
     )
     if st.button("🔄 立即重新同步", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
 
-    st.markdown("---")
 
-    st.markdown("**📤 上傳新檔（存入同步資料夾）**")
-    error_files = st.file_uploader(
-        "上傳調劑錯誤檔案",
-        type=["xlsx", "csv"],
-        accept_multiple_files=True,
-        help="上傳後會存進同步資料夾，下次開啟就不用再上傳。同名檔會以新版覆蓋。",
-        label_visibility="collapsed",
-        key="upload_error",
-    )
-    med_files = st.file_uploader(
-        "上傳處方量資料（選填）",
-        type=["xlsx", "csv"],
-        accept_multiple_files=True,
-        help=f"存入 {MEDICATION_SUBDIR} 子資料夾，用於「處方量分析」頁籤",
-        key="upload_med",
-    )
-
-
-# ── 上傳檔寫入同步資料夾（只處理一次，之後由資料夾讀取）───────────────────────
-_error_upload_data = [(f.name, f.getvalue()) for f in error_files] if error_files else []
-_med_upload_data   = [(f.name, f.getvalue()) for f in med_files] if med_files else []
-_memory_only_error, _memory_only_med = [], []   # 無法寫入資料夾時改用記憶體
-
-for _files, _sub, _fallback in [
-    (_error_upload_data, None, _memory_only_error),
-    (_med_upload_data, MEDICATION_SUBDIR, _memory_only_med),
-]:
-    if not _files:
-        continue
-    try:
-        _saved, _ = save_uploaded_to_folder(_files, data_dir, _sub)
-        if _saved:
-            st.toast(f"已存入同步資料夾：{', '.join(_saved)}", icon="✅")
-    except OSError as e:
-        logger.error("無法寫入同步資料夾 %s：%s", data_dir, e)
-        _fallback.extend(_files)
-
-if _memory_only_error or _memory_only_med:
-    with st.sidebar:
-        st.warning("⚠️ 無法寫入同步資料夾，本次上傳只在這個瀏覽器分頁有效。請確認資料夾路徑與權限。")
-
-
-# ── 掃描資料夾 ────────────────────────────────────────────────────────────────
-_sig = folder_signature(data_dir)
+# ── 讀取檔案清單 ─────────────────────────────────────────────────────────────
+try:
+    _sig = _list_all_files()
+except Exception as e:  # noqa: BLE001
+    logger.error("讀取檔案清單失敗：%s", e, exc_info=True)
+    st.error(f"無法讀取資料儲存位置：{e}")
+    st.stop()
 _error_sig, _med_sig = _sig
 st.session_state["_data_sig"] = _sig
 
+
+# ── 上傳 / 刪除（需上傳密碼；未設定密碼則不需要）────────────────────────────
+_upload_pw = _secret("upload_password")
+_unlocked = (not _upload_pw) or st.session_state.get("_upload_unlocked", False)
+
 with st.sidebar:
-    if not os.path.isdir(data_dir):
-        st.caption(f"⚠️ 找不到資料夾，上傳檔案時會自動建立：`{data_dir}`")
+    st.markdown("---")
+    st.markdown("**📤 上傳新檔**")
+    if not _unlocked:
+        with st.form("unlock_form", clear_on_submit=True):
+            _pw = st.text_input("上傳密碼", type="password",
+                                help="上傳或刪除檔案需要密碼，查看統計不需要。")
+            if st.form_submit_button("解鎖上傳", use_container_width=True):
+                if hmac.compare_digest(str(_pw), str(_upload_pw)):
+                    st.session_state["_upload_unlocked"] = True
+                    st.rerun()
+                else:
+                    st.error("密碼錯誤")
     else:
-        with st.expander(f"📄 資料夾內檔案（{len(_error_sig)} 個錯誤檔、{len(_med_sig)} 個處方量檔）"):
-            for _p, _mt, _sz in _error_sig:
-                _t = pd.Timestamp(_mt, unit="ns", tz="UTC").tz_convert("Asia/Taipei").strftime("%m/%d %H:%M")
-                st.markdown(f"<span style='font-size:0.78rem'>• {os.path.basename(_p)} "
-                            f"<span style='color:#94A3B8'>（{_t}）</span></span>",
-                            unsafe_allow_html=True)
-            for _p, _mt, _sz in _med_sig:
-                st.markdown(f"<span style='font-size:0.78rem'>• {MEDICATION_SUBDIR}/{os.path.basename(_p)}</span>",
-                            unsafe_allow_html=True)
+        _uk = st.session_state.get("_uploader_key", 0)
+        error_files = st.file_uploader(
+            "調劑錯誤檔案",
+            type=["xlsx", "csv"],
+            accept_multiple_files=True,
+            help="上傳後永久保存，所有人都看得到。同名檔會以新版覆蓋。",
+            key=f"upload_error_{_uk}",
+        )
+        med_files = st.file_uploader(
+            "處方量資料（選填）",
+            type=["xlsx", "csv"],
+            accept_multiple_files=True,
+            help="用於「處方量分析」頁籤",
+            key=f"upload_med_{_uk}",
+        )
+        _todo = [(f, None) for f in (error_files or [])] + \
+                [(f, MEDICATION_SUBDIR) for f in (med_files or [])]
+        if _todo:
+            _saved, _errs = [], []
+            with st.spinner("上傳中…"):
+                for f, sub in _todo:
+                    try:
+                        if _store.write(f.name, f.getvalue(), sub):
+                            _saved.append(f.name)
+                    except Exception as e:  # noqa: BLE001
+                        logger.error("上傳 %s 失敗：%s", f.name, e, exc_info=True)
+                        _errs.append(f"{f.name}：{e}")
+            if _errs:
+                st.error("上傳失敗：\n\n" + "\n".join(f"- {x}" for x in _errs))
+            else:
+                st.session_state["_uploader_key"] = _uk + 1   # 清空上傳框
+                st.session_state["_upload_msg"] = (
+                    f"已上傳：{', '.join(_saved)}" if _saved else "檔案內容與現有檔案相同，未變更。"
+                )
+                _refresh_file_list()
+                st.rerun()
+
+    if st.session_state.get("_upload_msg"):
+        st.success(st.session_state.pop("_upload_msg"))
+
+    with st.expander(f"📄 已存檔案（{len(_error_sig)} 個錯誤檔、{len(_med_sig)} 個處方量檔）"):
+        for _name, _ver in [(n, v) for n, v in _error_sig] + \
+                           [(f"{MEDICATION_SUBDIR}/{n}", v) for n, v in _med_sig]:
+            _c1, _c2 = st.columns([5, 1])
+            _c1.markdown(f"<span style='font-size:0.78rem'>• {_name}</span>", unsafe_allow_html=True)
+            if _unlocked and _c2.button("🗑", key=f"del_{_name}", help=f"刪除 {_name}"):
+                st.session_state["_confirm_delete"] = _name
+        _pending = st.session_state.get("_confirm_delete")
+        if _unlocked and _pending:
+            st.warning(f"確定刪除「{_pending}」？所有人的統計都會少掉這個檔案。")
+            _d1, _d2 = st.columns(2)
+            if _d1.button("確定刪除", type="primary", use_container_width=True):
+                _sub, _, _nm = _pending.rpartition("/")
+                try:
+                    _store.delete(_nm, _sub or None)
+                    st.session_state["_upload_msg"] = f"已刪除：{_pending}"
+                except Exception as e:  # noqa: BLE001
+                    st.session_state["_upload_msg"] = None
+                    st.error(f"刪除失敗：{e}")
+                st.session_state.pop("_confirm_delete", None)
+                _refresh_file_list()
+                st.rerun()
+            if _d2.button("取消", use_container_width=True):
+                st.session_state.pop("_confirm_delete", None)
+                st.rerun()
 
 
-# ── 背景檢查：資料夾變動時自動重新整理整頁 ──────────────────────────────────────
+# ── 背景檢查：檔案變動時自動重新整理整頁 ────────────────────────────────────────
 if auto_sync:
     @st.fragment(run_every=_AUTO_CHECK_SECONDS)
-    def _watch_folder():
-        if folder_signature(st.session_state.get("data_dir", DEFAULT_DATA_DIR)) != st.session_state.get("_data_sig"):
-            st.rerun(scope="app")
+    def _watch_files():
+        try:
+            if _list_all_files() != st.session_state.get("_data_sig"):
+                st.rerun(scope="app")
+        except Exception as e:  # noqa: BLE001 — 網路暫時失敗就等下一次
+            logger.warning("自動檢查失敗：%s", e)
 
     with st.sidebar:
-        _watch_folder()
+        _watch_files()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 未上傳資料 — Landing 畫面
 # ─────────────────────────────────────────────────────────────────────────────
 
-if not _error_sig and not _memory_only_error:
+if not _error_sig:
     st.markdown("""
     <div style="
         background: #FFFFFF;
@@ -519,10 +578,10 @@ if not _error_sig and not _memory_only_error:
         box-shadow: 0 2px 12px rgba(0,0,0,0.04);
     ">
         <div style="font-size: 3.5rem; margin-bottom: 16px; opacity: 0.6;">📤</div>
-        <h2 style="color: #1E293B; font-size: 1.3rem; margin: 0 0 8px 0;">同步資料夾內還沒有資料</h2>
+        <h2 style="color: #1E293B; font-size: 1.3rem; margin: 0 0 8px 0;">還沒有任何資料</h2>
         <p style="color: #64748B; font-size: 0.92rem; max-width: 460px; margin: 0 auto 20px auto;">
-            把調劑錯誤 Excel 存進左側的同步資料夾（每月一檔或合併檔皆可），
-            或從左側上傳一次（會自動存入資料夾）。之後有新檔案放進資料夾，統計會自動更新。
+            請從左側「上傳新檔」上傳調劑錯誤 Excel（每月一檔或合併檔皆可）。
+            檔案會永久保存，之後每月只要上傳新的月份，所有人的統計都會自動更新。
         </p>
         <div style="
             display: flex;
@@ -578,15 +637,27 @@ if not _error_sig and not _memory_only_error:
 # 資料讀取（快取）
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _read_buffers(sig, sub=None):
+    """依清單下載檔案 → list[BytesIO]，下載失敗的回傳在 failed。"""
+    bufs, failed = [], []
+    for name, _ver in sig:
+        try:
+            buf = io.BytesIO(_store.read(name, sub))
+            buf.name = name
+            bufs.append(buf)
+        except Exception as e:  # noqa: BLE001
+            failed.append((name, str(e)))
+    return bufs, failed
+
+
 @st.cache_data(show_spinner="載入並前處理調劑錯誤資料中…")
-def _load_from_folder(error_sig, memory_files):
-    """error_sig 含 (路徑, 修改時間, 大小)，檔案有任何變動快取就會失效、自動重讀。"""
-    paths = [p for p, _, _ in error_sig]
-    for name, data in memory_files:
-        buf = io.BytesIO(data)
-        buf.name = name
-        paths.append(buf)
-    return load_error_files_safely(paths)
+def _load_errors(error_sig):
+    """error_sig 為 (檔名, 版本)；任何檔案變動快取就會失效、自動重讀。"""
+    bufs, read_failed = _read_buffers(error_sig)
+    if not bufs:
+        raise FileNotFoundError("沒有任何可讀取的調劑錯誤檔案")
+    df_all, df_ud_all, df_opd_all, failed = load_error_files_safely(bufs)
+    return df_all, df_ud_all, df_opd_all, read_failed + failed
 
 
 @st.cache_data(show_spinner="建立分析時間區間中…")
@@ -595,25 +666,21 @@ def _build_windows(df_all, end_period):
 
 
 @st.cache_data(show_spinner="載入處方量資料中…")
-def _load_medication(med_sig, memory_files, df_opd_all):
-    file_list = [p for p, _, _ in med_sig]
-    for name, data in memory_files:
-        buf = io.BytesIO(data)
-        buf.name = name
-        file_list.append(buf)
-    return build_opd_error_rate(df_opd_all, _parse_medication_files(file_list))
+def _load_medication(med_sig, df_opd_all):
+    bufs, _ = _read_buffers(med_sig, MEDICATION_SUBDIR)
+    return build_opd_error_rate(df_opd_all, _parse_medication_files(bufs))
 
 
 # ── Step 1：讀取原始資料 ──────────────────────────────────────────────────────
 try:
-    df_all, df_ud_all, df_opd_all, _failed_files = _load_from_folder(_error_sig, _memory_only_error)
+    df_all, df_ud_all, df_opd_all, _failed_files = _load_errors(_error_sig)
 except Exception as e:
     st.error(f"資料載入失敗：{e}")
     st.stop()
 
-_n_files = len(_error_sig) + len(_memory_only_error)
+_n_files = len(_error_sig)
 if _failed_files:
-    st.warning("以下檔案無法讀取，已略過（若檔案正在複製中，稍後會自動重試）：\n\n" +
+    st.warning("以下檔案無法讀取，已略過（可刪除後重新上傳）：\n\n" +
                "\n".join(f"- {n}：{msg}" for n, msg in _failed_files))
     _n_files -= len(_failed_files)
 
@@ -1137,7 +1204,7 @@ with tab5:
 
 # ── Tab 6：處方量分析 ─────────────────────────────────────────────────────────
 with tab6:
-    if not _med_sig and not _memory_only_med:
+    if not _med_sig:
         st.markdown("""
         <div style="
             background: #FFFFFF;
@@ -1150,14 +1217,14 @@ with tab6:
             <div style="font-size: 2.5rem; margin-bottom: 12px; opacity: 0.5;">📊</div>
             <h3 style="color: #475569; margin: 0 0 8px 0; font-size: 1rem;">尚未上傳處方量資料</h3>
             <p style="color: #94A3B8; font-size: 0.84rem; max-width: 360px; margin: 0 auto;">
-                請將處方量 Excel 放進同步資料夾的「MedicationSummary」子資料夾，
-                或從左側上傳一次，即可啟用此頁面的分析功能。
+                請從左側「上傳新檔 → 處方量資料」上傳處方量 Excel，
+                即可啟用此頁面的分析功能。
             </p>
         </div>
         """, unsafe_allow_html=True)
     else:
         try:
-            merged = _load_medication(_med_sig, _memory_only_med, df_opd_all)
+            merged = _load_medication(_med_sig, df_opd_all)
         except Exception as e:
             st.error(f"處方量資料載入失敗：{e}")
             merged = None
