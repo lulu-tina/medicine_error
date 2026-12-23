@@ -351,6 +351,11 @@ def _parse_medication_files(file_list):
                     temp_df = temp_df[~temp_df["開藥日"].astype(str).str.contains("計|總")]
                     temp_df["開藥日"]   = pd.to_datetime(temp_df["開藥日"], errors="coerce").dt.normalize()
                     temp_df[target_col] = pd.to_numeric(temp_df[target_col], errors="coerce")
+                    # 年度工作表常由前一年複製而來：日期年份不是該工作表年份的列，是沒改到的舊資料，
+                    # 只保留「該年」與「前一年 12 月」（週起始日可能落在前一年年底）
+                    d = temp_df["開藥日"]
+                    keep = (d.dt.year == year_num) | ((d.dt.year == year_num - 1) & (d.dt.month == 12))
+                    temp_df = temp_df[keep]
                     if rate_col:
                         temp_df[rate_col] = (pd.to_numeric(temp_df[rate_col], errors="coerce") * 100).round(1)
                     all_dataframes.append(temp_df)
@@ -360,6 +365,14 @@ def _parse_medication_files(file_list):
 
     if all_dataframes:
         final_df = pd.concat(all_dataframes, ignore_index=True)
+        # 處方量 0 或空白 = 還沒填的日子（休診或尚未登錄），不列入
+        final_df = final_df[final_df["處方總計"].fillna(0) > 0]
+        # 同一天出現在多個檔案時只留一列（優先留有達成率的那列）
+        rate_cols = [c for c in final_df.columns if "達成率" in c]
+        if rate_cols:
+            final_df = final_df.assign(_has=final_df[rate_cols[0]].notna()).sort_values(
+                ["開藥日", "_has"], ascending=[True, False]).drop(columns="_has")
+        final_df = final_df.drop_duplicates(subset=["開藥日"], keep="first").reset_index(drop=True)
         print("處方量資料整理完成")
     else:
         final_df = pd.DataFrame()
@@ -398,7 +411,8 @@ def build_opd_error_rate(df_opd_all, medication_summary_df):
         .size()
         .reset_index(name="錯誤次數")
     )
-    merged = pd.merge(medication_summary_df, error_daily, on="開藥日", how="left")
+    med = medication_summary_df[medication_summary_df["處方總計"].fillna(0) > 0]
+    merged = pd.merge(med, error_daily, on="開藥日", how="left")
     merged["錯誤次數"]  = merged["錯誤次數"].fillna(0)
     merged["錯誤率"]    = merged["錯誤次數"] / merged["處方總計"]
     merged["錯誤率(%)"] = merged["錯誤率"] * 100
