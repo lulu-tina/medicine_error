@@ -52,8 +52,16 @@ Dependencies: `pandas`, `numpy`, `matplotlib`, `seaborn`, `openpyxl`
 ## Annual statistics (tab 「📆 年度高風險藥品」)
 
 - `analysis.get_top_error_drugs` — 錯誤率 = errors involving the drug ÷ all errors in the period (no per-drug dispensing volume exists in the data).
+- `analysis.get_drug_pair_errors` — ranking of drug pairs (對的藥品 ⇄ 錯的藥品, direction-agnostic, wrong-drug errors only); main chart of the tab.
+- Charts in this tab use Plotly (`visualization.plotly_pair_ranking`, `plotly_top_drugs`): full width, names above bars.
 - `analysis.get_controlled4_pair_errors` — pairs where both 對的藥品 and 錯的藥品 names contain 「管4」(also 管４/管四), different drugs, direction-agnostic.
 - Period: last 12 months (default) or a calendar year.
+
+## Recent alerts (tab 「⚠️ 近期警示」)
+
+- `analysis.get_rising_pair_alerts` / `get_rising_drug_alerts` — last N months (3 or 6) vs the rest of a 12-month window, by monthly average: 🆕 新出現 (0 before), 📈 上升 (≥ ratio × before), 🔁 持續高發.
+- `analysis.detect_brand_changes` — same drug code whose brand name in parentheses changed (proxy for 換廠); date = first appearance in error records, not the real switch date.
+- `analysis.wrong_drug_mask` — "wrong drug" test used by all pair functions; falls back to drug name (normalized by `_drug_key`) when 錯的藥品代碼 is blank.
 
 ## Key Data Concepts
 

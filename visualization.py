@@ -411,3 +411,119 @@ def plot_controlled4_pairs(pairs_df, font_prop, title="4 級管制藥品配錯�
         os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
         fig.savefig(save_path, dpi=200, bbox_inches="tight")
     return fig
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 互動式（Plotly）排名圖：給 Streamlit 用，滿版寬、字大、可滑鼠查看明細
+# ─────────────────────────────────────────────────────────────────────────────
+
+_PLOTLY_FONT = "Noto Sans TC, Microsoft JhengHei, PingFang TC, sans-serif"
+
+
+def _clean(name):
+    import re
+    return re.sub(r"\s+", " ", str(name)).strip()
+
+
+def _html(name):
+    return _clean(name).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def plotly_pair_ranking(pairs_df, pct_col, pct_label, dark="#1d4ed8", light="#93c5fd",
+                        top_n=15):
+    """
+    藥品組合排行榜（A⇄B）。每一列：上方是「名次. 藥品A ⇄ 藥品B」，下方是堆疊橫條
+    （深色 = A 配成 B，淺色 = B 配成 A），右端標示合計次數與比例。
+    pairs_df 為 analysis.get_drug_pair_errors / get_controlled4_pair_errors 的結果。
+    """
+    import plotly.graph_objects as go
+
+    d = pairs_df.head(top_n).reset_index(drop=True)
+    n = len(d)
+    ys = list(range(n))
+    a = [_html(x) for x in d["藥品A"]]
+    b = [_html(x) for x in d["藥品B"]]
+    total = d["錯誤次數"].tolist()
+    vmax = max(total) if total else 1
+
+    hover_ab = [f"<b>應給</b> {x}<br><b>給成</b> {y}<br>%{{x}} 次<extra></extra>" for x, y in zip(a, b)]
+    hover_ba = [f"<b>應給</b> {y}<br><b>給成</b> {x}<br>%{{x}} 次<extra></extra>" for x, y in zip(a, b)]
+
+    fig = go.Figure()
+    fig.add_bar(y=ys, x=d["A配成B"], orientation="h", name="A 配成 B（應給 A，給成 B）",
+                marker_color=dark, width=0.42, hovertemplate=hover_ab)
+    fig.add_bar(y=ys, x=d["B配成A"], orientation="h", name="B 配成 A（應給 B，給成 A）",
+                marker_color=light, width=0.42, hovertemplate=hover_ba)
+
+    for i in ys:
+        # 名次 + 組合名稱（放在橫條正上方，整列寬度都能用）
+        fig.add_annotation(
+            x=0, y=i - 0.27, xref="x", yref="y", xanchor="left", yanchor="bottom",
+            showarrow=False, align="left",
+            text=(f"<b style='color:#64748b'>{i + 1}.</b>  <b>{a[i]}</b>"
+                  f"  <span style='color:{dark}'>⇄</span>  <b>{b[i]}</b>"),
+            font=dict(size=15, color="#0f172a"),
+        )
+        # 右端：合計次數 · 比例
+        fig.add_annotation(
+            x=total[i], y=i, xref="x", yref="y", xanchor="left", xshift=8,
+            showarrow=False,
+            text=(f"<b>{total[i]} 次</b>  <span style='color:#64748b'>"
+                  f"{d[pct_col].iloc[i]:.1%}　（A→B {d['A配成B'].iloc[i]}、B→A {d['B配成A'].iloc[i]}）</span>"),
+            font=dict(size=14, color="#0f172a"),
+        )
+
+    fig.update_layout(
+        barmode="stack",
+        height=max(260, 74 * n + 90),
+        margin=dict(l=10, r=20, t=70, b=30),
+        font=dict(family=_PLOTLY_FONT, size=14, color="#0f172a"),
+        plot_bgcolor="white", paper_bgcolor="white",
+        bargap=0,
+        legend=dict(orientation="h", x=0, y=0.995, yanchor="top", yref="container",
+                    traceorder="normal", font=dict(size=13)),
+        hoverlabel=dict(font=dict(family=_PLOTLY_FONT, size=13)),
+    )
+    fig.update_yaxes(autorange="reversed", range=None, showticklabels=False,
+                     showgrid=False, zeroline=False, fixedrange=True)
+    fig.update_xaxes(range=[0, vmax * 1.22], dtick=max(1, round(vmax / 8)),
+                     showgrid=True, gridcolor="#eef2f7", zeroline=True,
+                     zerolinecolor="#cbd5e1", title=dict(text=f"錯誤次數（右端 % = {pct_label}）",
+                                                         font=dict(size=13, color="#64748b")),
+                     fixedrange=True)
+    return fig
+
+
+def plotly_top_drugs(top_df, color="#2563eb", top_n=15):
+    """單一藥品錯誤筆數排行（Plotly）。藥名放在橫條上方，字大、滿版。"""
+    import plotly.graph_objects as go
+
+    d = top_df.head(top_n).reset_index(drop=True)
+    n = len(d)
+    ys = list(range(n))
+    vals = d["涉及錯誤筆數"].tolist()
+    vmax = max(vals) if vals else 1
+    fig = go.Figure(go.Bar(
+        y=ys, x=vals, orientation="h", marker_color=color, width=0.42,
+        customdata=d[["應給此藥卻配錯", "誤給成此藥", "數量劑量錯"]].values,
+        hovertemplate=("應給此藥卻配錯 %{customdata[0]}<br>誤給成此藥 %{customdata[1]}"
+                       "<br>數量/劑量錯 %{customdata[2]}<extra></extra>"),
+    ))
+    for i in ys:
+        fig.add_annotation(x=0, y=i - 0.27, xref="x", yref="y", xanchor="left",
+                           yanchor="bottom", showarrow=False,
+                           text=f"<b style='color:#64748b'>{i + 1}.</b>  <b>{_html(d['藥品名稱'].iloc[i])}</b>",
+                           font=dict(size=15))
+        fig.add_annotation(x=vals[i], y=i, xref="x", yref="y", xanchor="left", xshift=8,
+                           showarrow=False,
+                           text=f"<b>{vals[i]} 筆</b>  <span style='color:#64748b'>{d['錯誤率'].iloc[i]:.1%}</span>",
+                           font=dict(size=14))
+    fig.update_layout(height=max(240, 66 * n + 60), margin=dict(l=10, r=20, t=20, b=30),
+                      font=dict(family=_PLOTLY_FONT, size=14, color="#0f172a"),
+                      plot_bgcolor="white", paper_bgcolor="white", bargap=0, showlegend=False)
+    fig.update_yaxes(autorange="reversed", showticklabels=False, showgrid=False,
+                     zeroline=False, fixedrange=True)
+    fig.update_xaxes(range=[0, vmax * 1.12], showgrid=True, gridcolor="#eef2f7",
+                     title=dict(text="涉及錯誤筆數", font=dict(size=13, color="#64748b")),
+                     fixedrange=True)
+    return fig

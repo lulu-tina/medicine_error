@@ -507,12 +507,13 @@ def get_top_error_drugs(df, top_n=20):
     return out[_TOP_DRUG_COLS].reset_index(drop=True), total
 
 
-_C4_COLS = [
+_PAIR_COLS = [
     "藥品A", "藥品B", "錯誤次數", "A配成B", "B配成A",
     "Dispensing Error", "Near Miss",
-    "佔管4組合錯誤", "佔全部錯誤", "門診", "住院", "急診",
+    "佔配錯組合", "佔全部錯誤", "門診", "住院", "急診",
     "藥品A代碼", "藥品B代碼",
 ]
+_C4_COLS = [c if c != "佔配錯組合" else "佔管4組合錯誤" for c in _PAIR_COLS]
 
 
 def is_controlled4(names):
@@ -520,51 +521,75 @@ def is_controlled4(names):
     return names.astype(str).str.contains(CONTROLLED4_PATTERN, regex=True, na=False)
 
 
-def get_controlled4_pair_errors(df):
+def _norm_name(s):
+    return s.astype(str).str.replace(r"\s+", " ", regex=True).str.strip()
+
+
+def _drug_key(s):
     """
-    第四級管制藥品互相配錯的組合統計（例如 Xanax ⇄ Ativan、Eurodin ⇄ Erispan-S）。
+    比對「是不是同一個藥」用的鍵：全形轉半形、去掉 [口服] 之類標籤、< > * ☆ ▲ 與空白、轉小寫。
+    例如「[口錠] Perampanel (Fycompa) F.C. <２mg>/tab」與「Perampanel (Fycompa) F.C. 2mg/tab」視為同一藥。
+    空值回傳空字串。
+    """
+    import unicodedata
+    k = s.astype("string").fillna("").astype(str).map(lambda x: unicodedata.normalize("NFKC", x))
+    k = k.str.replace(r"\[[^\]]*\]", "", regex=True)
+    k = k.str.replace(r"[<>*☆★▲△\s]", "", regex=True)
+    return k.str.lower()
 
-    條件：「對的藥品」與「錯的藥品」名稱都含「管4」，且兩者是不同藥品（排除數量錯）。
-    組合不分方向（A→B 與 B→A 視為同一組），藥品A 為較常「應給卻被配錯」的那一方。
 
-        佔管4組合錯誤 = 該組合次數 ÷ 期間內所有管4⇄管4 組合錯誤次數
-        佔全部錯誤     = 該組合次數 ÷ 期間內全部錯誤筆數
+def wrong_drug_mask(df):
+    """
+    哪些錯誤是「拿錯藥」（對、錯藥是不同藥品）。
+    - 對、錯藥代碼都有填：代碼不同，且藥名（正規化後）也不同。
+    - 錯的藥品代碼空白，但錯的藥品名稱有填：依藥名判斷，名稱（正規化後）與對的藥不同才算拿錯藥。
+    - 錯的藥品代碼與名稱都空白：數量錯 / 劑型錯等，不算拿錯藥。
+    """
+    rc = df["對的藥品代碼"].astype("string")
+    wc = df["錯的藥品代碼"].astype("string")
+    rk, wk = _drug_key(df["對的藥品"]), _drug_key(df["錯的藥品"])
+    same_code = (rc.notna() & wc.notna() & (rc == wc)).fillna(False).astype(bool)
+    has_wrong = wc.notna() | (wk != "")
+    diff_name = (wk == "") | (rk != wk)
+    return (has_wrong & ~same_code & diff_name).astype(bool)
 
-    回傳 (DataFrame, 摘要 dict)。
+
+def get_drug_pair_errors(df, controlled4_only=False):
+    """
+    「藥品組合」配錯排名：對的藥品 ⇄ 錯的藥品，不分方向（A→B 與 B→A 合併為同一組）。
+
+    只計「拿錯藥」的錯誤（對、錯藥是不同藥品）；數量錯 / 劑量錯不列入。
+    controlled4_only=True 時只取兩邊名稱都含「管4」的組合。
+    藥品A 為較常「應給卻被配錯」的那一方。
+
+        佔配錯組合 = 該組合次數 ÷ 期間內所有（符合條件的）配錯組合次數
+        佔全部錯誤 = 該組合次數 ÷ 期間內全部錯誤筆數
+
+    回傳 (DataFrame, 摘要 dict：全部錯誤 / 配錯組合錯誤)。
     """
     total_all = len(df)
-    summary = {"全部錯誤": total_all, "管4組合錯誤": 0, "管4數量錯": 0, "涉及管4錯誤": 0}
+    summary = {"全部錯誤": total_all, "配錯組合錯誤": 0}
     if total_all == 0:
-        return pd.DataFrame(columns=_C4_COLS), summary
+        return pd.DataFrame(columns=_PAIR_COLS), summary
 
-    r4 = is_controlled4(df["對的藥品"])
-    w4 = is_controlled4(df["錯的藥品"])
-    r_code = df["對的藥品代碼"].astype(str)
-    w_code = df["錯的藥品代碼"].astype(str)
-    same = r_code == w_code
-
-    summary["涉及管4錯誤"] = int((r4 | w4).sum())
-    summary["管4數量錯"] = int((r4 & ((w4 & same) | df["錯的藥品代碼"].isna())).sum())
-
-    c4 = df[r4 & w4 & ~same & df["藥品組合"].notna()].copy()
-    summary["管4組合錯誤"] = len(c4)
-    if c4.empty:
-        return pd.DataFrame(columns=_C4_COLS), summary
+    mask = wrong_drug_mask(df)
+    if controlled4_only:
+        mask &= is_controlled4(df["對的藥品"]) & is_controlled4(df["錯的藥品"])
+    p = df[mask].copy()
 
     # 以「藥名」組成不分方向的組合鍵：同一藥品即使有不同代碼也會合併在同一組
-    _norm = lambda s: s.astype(str).str.replace(r"\s+", " ", regex=True).str.strip()
-    c4["_rn"] = _norm(c4["對的藥品"])
-    c4["_wn"] = _norm(c4["錯的藥品"])
-    c4 = c4[c4["_rn"] != c4["_wn"]]
-    summary["管4組合錯誤"] = len(c4)
-    if c4.empty:
-        return pd.DataFrame(columns=_C4_COLS), summary
-    c4["_x"] = np.where(c4["_rn"] < c4["_wn"], c4["_rn"], c4["_wn"])
-    c4["_y"] = np.where(c4["_rn"] < c4["_wn"], c4["_wn"], c4["_rn"])
-    c4["_pair"] = c4["_x"] + "\x1f" + c4["_y"]
-    c4["_xy"] = c4["_rn"] == c4["_x"]
+    p["_rn"] = _norm_name(p["對的藥品"])
+    # 錯的藥品名稱空白（只有代碼）時以代碼代替，避免組合名稱是 nan
+    p["_wn"] = _norm_name(p["錯的藥品"].fillna(p["錯的藥品代碼"]))
+    summary["配錯組合錯誤"] = len(p)
+    if p.empty:
+        return pd.DataFrame(columns=_PAIR_COLS), summary
+    p["_x"] = np.where(p["_rn"] < p["_wn"], p["_rn"], p["_wn"])
+    p["_y"] = np.where(p["_rn"] < p["_wn"], p["_wn"], p["_rn"])
+    p["_pair"] = p["_x"] + "\x1f" + p["_y"]
+    p["_xy"] = p["_rn"] == p["_x"]
 
-    g = c4.groupby("_pair")
+    g = p.groupby("_pair")
     out = pd.DataFrame({
         "錯誤次數": g.size(),
         "_x": g["_x"].first(),
@@ -573,7 +598,8 @@ def get_controlled4_pair_errors(df):
     })
     out["_n_yx"] = out["錯誤次數"] - out["_n_xy"]
     for part in ["錯誤狀態", "扣庫別"]:
-        out = out.join(c4.groupby(["_pair", part]).size().unstack(fill_value=0))
+        if part in p.columns:
+            out = out.join(p.groupby(["_pair", part]).size().unstack(fill_value=0))
     for c in ["Dispensing Error", "Near Miss", "門診", "住院", "急診"]:
         if c not in out.columns:
             out[c] = 0
@@ -587,15 +613,300 @@ def get_controlled4_pair_errors(df):
     out["B配成A"] = np.where(swap, out["_n_xy"], out["_n_yx"])
 
     name_codes = pd.concat([
-        c4[["_rn", "對的藥品代碼"]].set_axis(["n", "c"], axis=1),
-        c4[["_wn", "錯的藥品代碼"]].set_axis(["n", "c"], axis=1),
+        p[["_rn", "對的藥品代碼"]].set_axis(["n", "c"], axis=1),
+        p[["_wn", "錯的藥品代碼"]].set_axis(["n", "c"], axis=1),
     ]).dropna().astype(str).groupby("n")["c"].agg(lambda x: "/".join(sorted(set(x))))
     out["藥品A代碼"] = out["藥品A"].map(name_codes)
     out["藥品B代碼"] = out["藥品B"].map(name_codes)
-    out["佔管4組合錯誤"] = out["錯誤次數"] / len(c4)
+    out["佔配錯組合"] = out["錯誤次數"] / len(p)
     out["佔全部錯誤"] = out["錯誤次數"] / total_all
     for c in ["錯誤次數", "A配成B", "B配成A", "Dispensing Error", "Near Miss", "門診", "住院", "急診"]:
         out[c] = out[c].astype(int)
 
     out = out.sort_values(["錯誤次數", "Dispensing Error"], ascending=False)
-    return out[_C4_COLS].reset_index(drop=True), summary
+    return out[_PAIR_COLS].reset_index(drop=True), summary
+
+
+def get_controlled4_pair_errors(df):
+    """
+    第四級管制藥品互相配錯的組合統計（例如 Xanax ⇄ Ativan、Eurodin ⇄ Erispan-S）。
+    條件：「對的藥品」與「錯的藥品」名稱都含「管4」，且兩者是不同藥品（排除數量錯）。
+
+        佔管4組合錯誤 = 該組合次數 ÷ 期間內所有管4⇄管4 組合錯誤次數
+
+    回傳 (DataFrame, 摘要 dict)。
+    """
+    pairs, s = get_drug_pair_errors(df, controlled4_only=True)
+    pairs = pairs.rename(columns={"佔配錯組合": "佔管4組合錯誤"})
+    summary = {"全部錯誤": s["全部錯誤"], "管4組合錯誤": s["配錯組合錯誤"],
+               "管4數量錯": 0, "管4與非管4搞混": 0, "管4其他": 0, "涉及管4錯誤": 0}
+    if len(df):
+        r4 = is_controlled4(df["對的藥品"])
+        w4 = is_controlled4(df["錯的藥品"])
+        wrong = wrong_drug_mask(df)
+        involved = r4 | w4
+        summary["涉及管4錯誤"] = int(involved.sum())
+        # 涉及管4 的錯誤 = 管4⇄管4 互相配錯 + 管4 與非管4 藥搞混 + 管4 品項正確但數量/劑型錯（+ 其他）
+        summary["管4數量錯"] = int((involved & ~wrong).sum())
+        summary["管4與非管4搞混"] = int((involved & wrong & (r4 ^ w4)).sum())
+        summary["管4其他"] = (summary["涉及管4錯誤"] - summary["管4組合錯誤"]
+                            - summary["管4數量錯"] - summary["管4與非管4搞混"])
+    return pairs[_C4_COLS], summary
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 近期警示：錯誤上升的藥品組合 / 藥品、疑似換廠（同代碼商品名改變）
+# ─────────────────────────────────────────────────────────────────────────────
+
+ALERT_NEW, ALERT_UP, ALERT_HIGH = "🆕 新出現", "📈 上升", "🔁 持續高發"
+_ALERT_ORDER = {ALERT_NEW: 0, ALERT_UP: 1, ALERT_HIGH: 2}
+
+
+def _alert_windows(df_all, recent_months, base_months, end_period=None):
+    ym = df_all["開藥日"].dt.to_period("M")
+    end = pd.Period(end_period, freq="M") if end_period else ym.max()
+    r_start = end - (recent_months - 1)
+    b_start = r_start - base_months
+    months = pd.period_range(b_start, end, freq="M")
+    return ym, end, r_start, b_start, months
+
+
+def _classify(recent, base, recent_months, base_months, min_recent, ratio):
+    r_avg = recent / recent_months
+    b_avg = base / base_months
+    if recent < min_recent:
+        return None, r_avg, b_avg, np.nan
+    if base == 0:
+        return ALERT_NEW, r_avg, b_avg, np.inf
+    x = r_avg / b_avg
+    return (ALERT_UP if x >= ratio else ALERT_HIGH), r_avg, b_avg, x
+
+
+def _alert_frame(keys_df, key_col, ym, r_start, b_start, months, recent_months, base_months,
+                 min_recent, ratio):
+    """keys_df: 每列一筆（錯誤 × 鍵）的長表，含 key_col 與 _ym。"""
+    d = keys_df[(keys_df["_ym"] >= b_start)]
+    if d.empty:
+        return pd.DataFrame()
+    monthly = d.groupby([key_col, "_ym"]).size().unstack(fill_value=0)
+    monthly = monthly.reindex(columns=months, fill_value=0)
+    rec_cols = [m for m in months if m >= r_start]
+    base_cols = [m for m in months if m < r_start]
+    rows = []
+    for k, row in monthly.iterrows():
+        rc, bc = int(row[rec_cols].sum()), int(row[base_cols].sum())
+        status, r_avg, b_avg, x = _classify(rc, bc, recent_months, base_months, min_recent, ratio)
+        if status is None:
+            continue
+        rows.append({key_col: k, "狀態": status, "近期次數": rc, "前期次數": bc,
+                     "近期月均": r_avg, "前期月均": b_avg, "倍數": x,
+                     "每月趨勢": row.tolist(),
+                     "最近發生": d.loc[d[key_col] == k, "開藥日"].max()})
+    out = pd.DataFrame(rows)
+    if out.empty:
+        return out
+    out["_o"] = out["狀態"].map(_ALERT_ORDER)
+    out = out.sort_values(["_o", "近期次數", "倍數"], ascending=[True, False, False]).drop(columns="_o")
+    return out.reset_index(drop=True)
+
+
+def get_rising_pair_alerts(df_all, recent_months=3, base_months=9, min_recent=3, ratio=2.0,
+                           end_period=None):
+    """
+    近期錯誤上升的「藥品組合」（A⇄B，不分方向；只計拿錯藥）。
+      近期 = 最後 recent_months 個月；前期 = 再往前 base_months 個月。
+      🆕 新出現：前期 0 次、近期 ≥ min_recent 次
+      📈 上升：近期月均 ≥ ratio × 前期月均，且近期 ≥ min_recent 次
+      🔁 持續高發：近期 ≥ min_recent 次，但沒有明顯上升
+    """
+    ym, end, r_start, b_start, months = _alert_windows(df_all, recent_months, base_months, end_period)
+    d = df_all[(ym >= b_start) & (ym <= end) & wrong_drug_mask(df_all)].copy()
+    if d.empty:
+        return pd.DataFrame()
+    d["_ym"] = d["開藥日"].dt.to_period("M")
+    rn = _norm_name(d["對的藥品"])
+    wn = _norm_name(d["錯的藥品"].fillna(d["錯的藥品代碼"]))
+    d["_pair"] = np.where(rn < wn, rn + "\x1f" + wn, wn + "\x1f" + rn)
+    out = _alert_frame(d, "_pair", ym, r_start, b_start, months, recent_months, base_months,
+                       min_recent, ratio)
+    if out.empty:
+        return out
+    # 以整段期間較常見的方向決定 A / B
+    pairs, _ = get_drug_pair_errors(d)
+    ab = {"\x1f".join(sorted([a, b])): (a, b, x, y)
+          for a, b, x, y in zip(pairs["藥品A"], pairs["藥品B"], pairs["A配成B"], pairs["B配成A"])}
+    out["藥品A"] = out["_pair"].map(lambda k: ab.get(k, k.split("\x1f"))[0])
+    out["藥品B"] = out["_pair"].map(lambda k: ab.get(k, k.split("\x1f"))[1])
+    cols = ["狀態", "藥品A", "藥品B", "近期次數", "前期次數", "近期月均", "前期月均", "倍數",
+            "每月趨勢", "最近發生"]
+    return out[cols]
+
+
+def get_rising_drug_alerts(df_all, recent_months=3, base_months=9, min_recent=3, ratio=2.0,
+                           end_period=None):
+    """近期錯誤上升的「單一藥品」（該藥是對的藥或錯的藥都算，每筆錯誤每個藥只算一次）。"""
+    ym, end, r_start, b_start, months = _alert_windows(df_all, recent_months, base_months, end_period)
+    d = df_all[(ym >= b_start) & (ym <= end)].reset_index(drop=True).copy()
+    if d.empty:
+        return pd.DataFrame()
+    d["_rid"] = d.index
+    d["_ym"] = d["開藥日"].dt.to_period("M")
+    long = pd.concat([
+        d.assign(代碼=d["對的藥品代碼"], 名稱=d["對的藥品"]),
+        d[d["錯的藥品代碼"].notna()].assign(代碼=d["錯的藥品代碼"], 名稱=d["錯的藥品"]),
+    ]).dropna(subset=["代碼"])
+    long["代碼"] = long["代碼"].astype(str)
+    long = long.drop_duplicates(subset=["_rid", "代碼"])
+    out = _alert_frame(long, "代碼", ym, r_start, b_start, months, recent_months, base_months,
+                       min_recent, ratio)
+    if out.empty:
+        return out
+    latest = (long.dropna(subset=["名稱"]).sort_values("開藥日")
+              .groupby("代碼")["名稱"].last().map(lambda s: " ".join(str(s).split())))
+    out["藥品名稱"] = out["代碼"].map(latest)
+    # 近期跟誰配錯：→ X 應給本藥卻給成 X；← X 應給 X 卻給成本藥；數量錯等 = 品項正確
+    rec = d[d["_ym"] >= r_start].assign(_wrong=lambda x: wrong_drug_mask(x))
+
+    def _partners(code):
+        pr = _partner_rows(rec, code)
+        return "；".join(f"{k} {v}次" for k, v in pr["對象"].value_counts().items())
+
+    out["近期跟誰配錯"] = out["代碼"].map(_partners)
+    out = out.rename(columns={"代碼": "藥品代碼"})
+    cols = ["狀態", "藥品代碼", "藥品名稱", "近期跟誰配錯", "近期次數", "前期次數", "近期月均",
+            "前期月均", "倍數", "每月趨勢", "最近發生"]
+    return out[cols]
+
+
+def _brand_tokens(name):
+    """
+    從藥名括號內取出「商品名」鍵：只留英文字母，去掉劑型縮寫；
+    與括號外學名相同的字（如 Aspirin、Atorvastatin）或「成份:」說明不算商品名。
+    """
+    import re
+    import unicodedata
+    n = unicodedata.normalize("NFKC", str(name))
+    outside = re.sub(r"\([^()]*\)", " ", n).lower()
+    outside_words = set(re.findall(r"[a-z]{4,}", outside))
+    toks = set()
+    for t in re.findall(r"\(([^()]*)\)", n):
+        if "成份" in t or "成分" in t:
+            continue
+        t = re.sub(r"[^A-Za-z\- ]", " ", t).lower()
+        words = [w for w in re.split(r"[\s\-]+", t)
+                 if w and w not in {"sol", "oint", "cream", "tab", "cap", "fc", "ma", "n", "p",
+                                    "xl", "sr", "la", "pr", "od", "xr", "inhalation", "easy",
+                                    "orabase", "protect", "chrono", "respules", "f", "c"}]
+        words = [w for w in words if w not in outside_words]
+        key = "".join(words)
+        if len(key) >= 4:
+            toks.add(key)
+    return frozenset(toks)
+
+
+def _partner_rows(d, code, since=None):
+    """
+    某藥品代碼的每筆錯誤，及「跟誰配錯」：
+      → X：應給本藥，卻給成 X
+      ← X：應給 X，卻給成本藥
+      數量錯等：品項正確（數量 / 劑型等錯）
+    d 需含 wrong_drug_mask 結果欄 _wrong（沒有時自動計算）。
+    """
+    if "_wrong" not in d.columns:
+        d = d.assign(_wrong=wrong_drug_mask(d))
+    rc = d["對的藥品代碼"].astype("string")
+    wc = d["錯的藥品代碼"].astype("string")
+    sel = (rc == code).fillna(False) | (wc == code).fillna(False)
+    if since is not None:
+        sel &= d["開藥日"].dt.to_period("M") >= since
+    x = d[sel].copy()
+    if x.empty:
+        return x.assign(方向=pd.Series(dtype=str), 對象=pd.Series(dtype=str))
+    clean = _norm_name
+    is_right = (x["對的藥品代碼"].astype("string") == code).fillna(False)
+    wn = clean(x["錯的藥品"].fillna(x["錯的藥品代碼"]))
+    rn = clean(x["對的藥品"])
+    x["方向"] = np.where(~x["_wrong"], "數量錯等",
+                np.where(is_right, "給成：應給此藥，卻給成對方", "應給：應給對方，卻給成此藥"))
+    x["對象"] = np.where(~x["_wrong"], "數量錯等",
+                np.where(is_right, "→ " + wn, "← " + rn))
+    x["配錯對象"] = np.where(~x["_wrong"], "（品項正確）", np.where(is_right, wn, rn))
+    return x.sort_values("開藥日")
+
+
+def get_drug_errors_after(df_all, code, since):
+    """某藥品代碼自 since（YYYY-MM）起的每筆錯誤明細，含「跟誰配錯」與方向。"""
+    x = _partner_rows(df_all, str(code), since=pd.Period(since, freq="M"))
+    if x.empty:
+        return pd.DataFrame(columns=["開藥日", "方向", "配錯對象", "錯誤類型", "對的數量", "錯的數量",
+                                     "扣庫別", "錯誤狀態"])
+    cols = [c for c in ["開藥日", "方向", "配錯對象", "錯誤類型", "對的數量", "錯的數量",
+                        "扣庫別", "調劑來源", "錯誤狀態"] if c in x.columns]
+    out = x[cols].copy()
+    out["開藥日"] = out["開藥日"].dt.strftime("%Y-%m-%d")
+    return out.reset_index(drop=True)
+
+
+def detect_brand_changes(df_all, lookback_months=12, end_period=None):
+    """
+    疑似換廠 / 換商品名：同一個藥品代碼，前後出現不同的商品名（括號內名稱）。
+
+    注意：資料只有錯誤紀錄，所以「新名稱首次出現」是指新名稱第一次出現在錯誤紀錄的月份，
+    不一定是實際換廠日；請以藥庫的換廠紀錄確認。
+    只列出新名稱在最近 lookback_months 個月內才出現的代碼。
+    回傳欄位：藥品代碼、舊名稱、新名稱、新名稱首次出現、換名前月均、換名後月均、換名後次數、每月趨勢、變化。
+    """
+    if df_all.empty:
+        return pd.DataFrame()
+    ym_all = df_all["開藥日"].dt.to_period("M")
+    end = pd.Period(end_period, freq="M") if end_period else ym_all.max()
+    first_month = ym_all.min()
+    d = df_all[ym_all <= end].reset_index(drop=True).copy()
+    d["_rid"] = d.index
+    d["_ym"] = d["開藥日"].dt.to_period("M")
+    long = pd.concat([
+        d[["_rid", "_ym", "開藥日", "對的藥品代碼", "對的藥品"]].set_axis(["_rid", "_ym", "日", "代碼", "名稱"], axis=1),
+        d[["_rid", "_ym", "開藥日", "錯的藥品代碼", "錯的藥品"]].set_axis(["_rid", "_ym", "日", "代碼", "名稱"], axis=1),
+    ]).dropna(subset=["代碼", "名稱"])
+    long["代碼"] = long["代碼"].astype(str)
+    long = long.drop_duplicates(subset=["_rid", "代碼"])
+    long["_b"] = long["名稱"].map(_brand_tokens)
+    d["_wrong"] = wrong_drug_mask(d)
+
+    since = end - (lookback_months - 1)
+    trend_months = pd.period_range(end - 11, end, freq="M")
+    rows = []
+    for code, g in long.groupby("代碼"):
+        gb = g[g["_b"].map(len) > 0].sort_values("日")
+        if gb.empty:
+            continue
+        first_b = gb["_b"].iloc[0]
+        newer = gb[gb["_b"].map(lambda b: not (b & first_b))]
+        if newer.empty:
+            continue
+        sw = newer["_ym"].min()
+        if sw < since:
+            continue
+        old_name = " ".join(str(gb[gb["_ym"] < sw]["名稱"].iloc[-1] if (gb["_ym"] < sw).any()
+                                else gb["名稱"].iloc[0]).split())
+        new_name = " ".join(str(newer["名稱"].iloc[-1]).split())
+        before_m = max(1, (sw - first_month).n)
+        after_m = max(1, (end - sw).n + 1)
+        n_before = int((g["_ym"] < sw).sum())
+        n_after = int((g["_ym"] >= sw).sum())
+        b_avg, a_avg = n_before / before_m, n_after / after_m
+        trend = g.groupby("_ym").size().reindex(trend_months, fill_value=0).tolist()
+        change = ("⚠️ 換名後錯誤變多" if (a_avg >= 1.5 * b_avg and n_after >= 2) else "—")
+        after = _partner_rows(d, code, since=sw)
+        parts = [f"{k} {v}次" for k, v in after["對象"].value_counts().items()]
+        rows.append({"變化": change, "藥品代碼": code, "舊名稱": old_name, "新名稱": new_name,
+                     "換名後跟誰配錯": "；".join(parts),
+                     "新名稱首次出現": sw.strftime("%Y-%m"),
+                     "換名前月均": b_avg, "換名後月均": a_avg,
+                     "換名前次數": n_before, "換名後次數": n_after, "每月趨勢": trend})
+    out = pd.DataFrame(rows)
+    if out.empty:
+        return out
+    out["_o"] = (out["變化"] == "—").astype(int)
+    return (out.sort_values(["_o", "換名後次數"], ascending=[True, False])
+               .drop(columns="_o").reset_index(drop=True))

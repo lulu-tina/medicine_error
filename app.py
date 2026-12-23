@@ -43,7 +43,12 @@ from analysis import (
     get_low_volume_high_error_days,
     get_new_staff_errors_per_window,
     get_top_drug_pairs_per_window,
+    detect_brand_changes,
+    get_drug_errors_after,
     get_controlled4_pair_errors,
+    get_rising_drug_alerts,
+    get_rising_pair_alerts,
+    get_drug_pair_errors,
     get_top_error_drugs,
     slice_period,
     slice_year,
@@ -57,8 +62,8 @@ from visualization import (
     plot_weekday_source_heatmaps,
     plot_weekday_source_trend_lines,
     plot_weekday_trend_lines,
-    plot_controlled4_pairs,
-    plot_top_error_drugs,
+    plotly_pair_ranking,
+    plotly_top_drugs,
     setup_font,
 )
 
@@ -838,10 +843,11 @@ _SEARCH_DETAIL_COL_CONFIG = {
 # 導覽頁籤
 # ─────────────────────────────────────────────────────────────────────────────
 
-tab1, tab2, tab_year, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
+tab1, tab2, tab_year, tab_alert, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
     "📈 月趨勢",
     "💊 藥品組合",
     "📆 年度高風險藥品",
+    "⚠️ 近期警示",
     "👤 新人錯誤",
     "📅 星期分析",
     "❗ 錯誤原因",
@@ -944,7 +950,19 @@ _YEAR_DRUG_COL_CONFIG = {
         help="該藥涉及的錯誤筆數 ÷ 期間全部錯誤筆數"),
     "應給此藥卻配錯": st.column_config.NumberColumn("應給此藥卻配錯", help="此藥是「對的藥品」"),
     "誤給成此藥": st.column_config.NumberColumn("誤給成此藥", help="此藥是「錯的藥品」"),
-    "數量劑量錯": st.column_config.NumberColumn("數量/劑量錯", help="沒有拿錯藥，是數量或劑量錯"),
+    "數量劑量錯": st.column_config.NumberColumn("品項正確（數量錯等）", help="沒有拿錯藥，絕大多數是數量錯"),
+}
+_PAIR_COL_CONFIG = {
+    "藥品A": st.column_config.TextColumn("藥品 A", width="medium"),
+    "藥品B": st.column_config.TextColumn("藥品 B", width="medium"),
+    "錯誤次數": st.column_config.NumberColumn("配錯次數", format="%d 次"),
+    "A配成B": st.column_config.NumberColumn("A 配成 B", help="應給 A，給成 B"),
+    "B配成A": st.column_config.NumberColumn("B 配成 A", help="應給 B，給成 A"),
+    "佔全部錯誤": st.column_config.ProgressColumn(
+        "佔全部錯誤", format="percent", min_value=0, max_value=0.1,
+        help="該組合次數 ÷ 期間全部錯誤筆數"),
+    "佔配錯組合": st.column_config.NumberColumn(
+        "佔拿錯藥錯誤", format="percent", help="該組合次數 ÷ 期間內所有「拿錯藥」錯誤（排除品項正確、只是數量錯等）"),
 }
 _C4_COL_CONFIG = {
     "藥品A": st.column_config.TextColumn("藥品 A", width="medium"),
@@ -961,9 +979,10 @@ _C4_COL_CONFIG = {
 
 
 @st.cache_data
-def _year_excel(top_df, c4_df, label):
+def _year_excel(pair_df, top_df, c4_df, label):
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        pair_df.to_excel(w, sheet_name="配錯藥品組合", index=False)
         top_df.to_excel(w, sheet_name="錯誤率最高藥品", index=False)
         c4_df.to_excel(w, sheet_name="管4配錯組合", index=False)
     return buf.getvalue()
@@ -992,28 +1011,66 @@ with tab_year:
 
         _top_drugs, _total_year = get_top_error_drugs(_df_year, top_n=int(_top_n))
         _c4_pairs, _c4_sum = get_controlled4_pair_errors(_df_year)
+        _pairs, _pair_sum = get_drug_pair_errors(_df_year)
 
-        # ── 錯誤率最高的藥 ────────────────────────────────────────────────
+        # ── 最常配錯的藥品組合（A⇄B） ────────────────────────────────────
         with st.container(border=True):
             _section_title(
-                "🏆", f"錯誤率最高的藥品（{_period_label}）",
-                f"期間共 {_total_year:,} 筆錯誤。錯誤率 = 該藥涉及的錯誤筆數 ÷ 期間全部錯誤筆數；"
-                "一筆錯誤同時涉及對、錯兩種藥，因此各藥加總會超過 100%。",
+                "🔁", f"最常互相配錯的藥品組合（{_period_label}）",
+                "「應給 A 卻給成 B」與「應給 B 卻給成 A」合併為同一組（A⇄B）；只計拿錯藥，"
+                "品項正確、只是數量錯等的不列入。滑鼠移到橫條上可看方向明細。",
             )
-            if _top_drugs.empty:
-                st.info("此期間沒有錯誤紀錄。")
+            _REPEAT_MIN = 5
+            _repeat = _pairs[_pairs["錯誤次數"] >= _REPEAT_MIN] if not _pairs.empty else _pairs
+            _p1, _p2, _p3 = st.columns(3)
+            _p1.metric("期間調劑錯誤總筆數", f"{_pair_sum['全部錯誤']:,} 筆",
+                       help="期間內所有調劑錯誤紀錄（所有錯誤類型都算）")
+            _p2.metric("藥物品項錯誤筆數", f"{_pair_sum['配錯組合錯誤']:,} 筆",
+                       help="把 A 藥給成另一種 B 藥的錯誤（含不同劑量的同成分藥）；品項正確、只是數量錯等的不算")
+            _p3.metric(f"重複發生的組合（≥{_REPEAT_MIN} 次）", f"{len(_repeat)} 組",
+                       help=f"同一組 A⇄B 在期間內配錯 {_REPEAT_MIN} 次以上；點下方展開看清單")
+            if len(_repeat):
+                with st.expander(f"📋 查看配錯 ≥{_REPEAT_MIN} 次的 {len(_repeat)} 組藥品組合"):
+                    st.dataframe(
+                        _repeat[["藥品A", "藥品B", "錯誤次數", "A配成B", "B配成A", "佔全部錯誤"]],
+                        column_config=_PAIR_COL_CONFIG,
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+
+            if _pairs.empty:
+                st.info("此期間沒有拿錯藥的紀錄。")
             else:
-                _g1, _ = st.columns([3, 1])
-                with _g1:
-                    _show(plot_top_error_drugs(_top_drugs, font_prop,
-                                               title=f"錯誤率最高的藥品 Top {len(_top_drugs)}"))
+                st.plotly_chart(
+                    plotly_pair_ranking(_pairs, "佔全部錯誤", "佔全部錯誤筆數", top_n=int(_top_n)),
+                    config={"displaylogo": False},
+                    key="year_pair_chart",
+                )
                 st.dataframe(
-                    _top_drugs,
-                    column_config=_YEAR_DRUG_COL_CONFIG,
+                    _pairs[["藥品A", "藥品B", "錯誤次數", "A配成B", "B配成A", "佔全部錯誤",
+                            "佔配錯組合", "Dispensing Error", "Near Miss", "門診", "住院", "急診"]],
+                    column_config=_PAIR_COL_CONFIG,
                     use_container_width=True,
                     hide_index=True,
-                    height=min(36 * len(_top_drugs) + 40, 640),
+                    height=min(36 * min(len(_pairs), 15) + 40, 600),
                 )
+
+            with st.expander(f"單一藥品排行：涉及錯誤筆數最多的藥品（期間共 {_total_year:,} 筆錯誤）"):
+                st.caption("錯誤率 = 該藥涉及的錯誤筆數 ÷ 期間全部錯誤筆數；一筆錯誤同時涉及對、錯兩種藥，"
+                           "因此各藥加總會超過 100%。")
+                if _top_drugs.empty:
+                    st.info("此期間沒有錯誤紀錄。")
+                else:
+                    st.plotly_chart(plotly_top_drugs(_top_drugs, top_n=int(_top_n)),
+                                    config={"displaylogo": False},
+                                    key="year_top_drug_chart")
+                    st.dataframe(
+                        _top_drugs,
+                        column_config=_YEAR_DRUG_COL_CONFIG,
+                        use_container_width=True,
+                        hide_index=True,
+                        height=min(36 * len(_top_drugs) + 40, 640),
+                    )
 
         # ── 4 級管制藥品配錯組合 ──────────────────────────────────────────
         with st.container(border=True):
@@ -1023,18 +1080,30 @@ with tab_year:
             )
             _k1, _k2, _k3, _k4 = st.columns(4)
             _k1.metric("管4 ⇄ 管4 配錯", f"{_c4_sum['管4組合錯誤']} 次")
-            _k2.metric("佔全部錯誤",
+            _k2.metric("佔全部錯誤比例",
                        f"{_c4_sum['管4組合錯誤'] / _c4_sum['全部錯誤']:.2%}" if _c4_sum["全部錯誤"] else "—")
             _k3.metric("配錯組合數", f"{len(_c4_pairs)} 組")
+            _c4_other = (f"＋ 其他 {_c4_sum['管4其他']} 筆" if _c4_sum["管4其他"] else "")
             _k4.metric("涉及管4的錯誤（任一邊）", f"{_c4_sum['涉及管4錯誤']} 筆",
-                       help=f"其中管4 數量/劑量錯 {_c4_sum['管4數量錯']} 筆")
+                       help="對的藥或錯的藥，只要有一邊是管4 就算（細項見下方）")
+            st.markdown(
+                f"<div style='color:#475569;font-size:0.9rem;margin:-6px 0 10px 2px'>"
+                f"涉及管4 的 <b>{_c4_sum['涉及管4錯誤']}</b> 筆 ＝ "
+                f"管4 ⇄ 管4 互相配錯 <b>{_c4_sum['管4組合錯誤']}</b> 筆 ＋ "
+                f"管4 與非管制藥搞混 <b>{_c4_sum['管4與非管4搞混']}</b> 筆 ＋ "
+                f"管4 品項正確、但數量/劑型錯 <b>{_c4_sum['管4數量錯']}</b> 筆{_c4_other}</div>",
+                unsafe_allow_html=True,
+            )
 
             if _c4_pairs.empty:
                 st.info("此期間沒有兩邊都是 4 級管制藥品的配錯紀錄。")
             else:
-                _h1, _ = st.columns([3, 1])
-                with _h1:
-                    _show(plot_controlled4_pairs(_c4_pairs.head(int(_top_n)), font_prop))
+                st.plotly_chart(
+                    plotly_pair_ranking(_c4_pairs, "佔管4組合錯誤", "佔管4⇄管4 配錯",
+                                        dark="#b91c1c", light="#fca5a5", top_n=int(_top_n)),
+                    config={"displaylogo": False},
+                    key="year_c4_chart",
+                )
                 st.dataframe(
                     _c4_pairs[["藥品A", "藥品B", "錯誤次數", "A配成B", "B配成A",
                                "佔管4組合錯誤", "佔全部錯誤", "Dispensing Error", "Near Miss",
@@ -1046,7 +1115,7 @@ with tab_year:
 
         st.download_button(
             f"⬇ 下載年度統計（{_period_label}）.xlsx",
-            data=_year_excel(_top_drugs, _c4_pairs, _period_label),
+            data=_year_excel(_pairs, _top_drugs, _c4_pairs, _period_label),
             file_name=f"年度高風險藥品_{_period_label.replace('～', '_')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
@@ -1054,6 +1123,324 @@ with tab_year:
     except Exception as e:
         logger.error("Tab 年度高風險藥品 處理失敗：%s", e, exc_info=True)
         st.warning(f"年度統計處理失敗：{e}")
+
+
+# ── Tab：近期警示（錯誤上升的組合 / 藥品、疑似換廠） ─────────────────────────
+def _fmt_ratio(x):
+    if pd.isna(x):
+        return ""
+    return "前期 0 次" if x == float("inf") else f"{x:.1f} 倍"
+
+
+def _alert_view(df):
+    v = df.copy()
+    v["倍數"] = v["倍數"].map(_fmt_ratio)
+    v["最近發生"] = pd.to_datetime(v["最近發生"]).dt.strftime("%Y-%m-%d")
+    return v
+
+
+_TABLE_CSS = """
+    <style>
+    .bt-wrap{max-height:720px;overflow:auto;border:1px solid #e2e8f0;border-radius:10px;}
+    .bt{width:100%;border-collapse:collapse;font-size:14px;color:#0f172a;}
+    .bt th{position:sticky;top:0;background:#f1f5f9;text-align:left;font-weight:600;
+           padding:8px 10px;border-bottom:1px solid #e2e8f0;white-space:nowrap;}
+    .bt td{padding:8px 10px;border-bottom:1px solid #eef2f7;vertical-align:top;line-height:1.45;}
+    .bt tr.warn td{background:#fffbeb;}
+    .bt td.num{text-align:right;white-space:nowrap;}
+    .bt td.nm{min-width:150px;max-width:230px;}
+    .bt td.pt{min-width:380px;}
+    .bt .p{display:block;margin:1px 0;}
+    .bt .tag, .bt-legend .tag{display:inline-block;font-size:12px;padding:0 6px;border-radius:4px;margin-right:6px;
+             font-weight:600;white-space:nowrap;}
+    .t1{background:#fee2e2;color:#b91c1c;} .t2{background:#dbeafe;color:#1d4ed8;}
+    .t3{background:#e2e8f0;color:#475569;}
+    .bt .cnt{color:#64748b;margin-left:4px;white-space:nowrap;}
+    .bt-legend{font-size:13px;color:#475569;margin:2px 0 8px 0;}
+    .bt-legend .tag{margin-left:2px;}
+    .bt td.st{white-space:nowrap;font-weight:600;}
+    .bt th.rc{background:#fee2e2;color:#991b1b;}
+    </style>"""
+
+
+def _spark_svg(vals, color="#1e3a8a", w=110, h=26, recent_n=0, recent_color="#dc2626"):
+    """迷你長條圖。recent_n > 0 時，最後 recent_n 個月（近期）用 recent_color 並加底色區隔。"""
+    vals = list(vals) or [0]
+    vmax = max(vals) or 1
+    n = len(vals)
+    bw = w / n
+    bg = ""
+    if recent_n:
+        x0 = (n - recent_n) * bw
+        bg = (f'<rect x="{x0:.1f}" y="0" width="{w - x0:.1f}" height="{h}" fill="#fee2e2" opacity="0.6"/>'
+              f'<line x1="{x0:.1f}" y1="0" x2="{x0:.1f}" y2="{h}" stroke="#f87171" stroke-dasharray="2,2"/>')
+    bars = "".join(
+        f'<rect x="{i * bw + 1:.1f}" y="{h - (v / vmax) * (h - 2):.1f}" width="{bw - 2:.1f}" '
+        f'height="{(v / vmax) * (h - 2):.1f}" fill="{recent_color if (recent_n and i >= n - recent_n) else color}" rx="1"/>'
+        for i, v in enumerate(vals) if v
+    )
+    return (f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}">{bg}'
+            f'<line x1="0" y1="{h - 0.5}" x2="{w}" y2="{h - 0.5}" stroke="#cbd5e1"/>{bars}</svg>')
+
+
+def _partner_cell(text):
+    """「→ X n次；← Y n次；數量錯等 n次」→ 每個對象一行、加顏色標籤的 HTML。"""
+    import html as _h
+    parts = []
+    for item in [x for x in str(text).split("；") if x and x != "nan"]:
+        body, _, cnt = item.rpartition(" ")
+        if body.startswith("→ "):
+            tag, name = '<span class="tag t1">給成</span>', body[2:]
+        elif body.startswith("← "):
+            tag, name = '<span class="tag t2">應給</span>', body[2:]
+        else:
+            tag, name = '<span class="tag t3">數量錯等</span>', ""
+        parts.append(f'<span class="p">{tag}{_h.escape(name)}<span class="cnt">{_h.escape(cnt)}</span></span>')
+    return "".join(parts) or "—"
+
+
+_PARTNER_LEGEND = (
+    '<div class="bt-legend"><span class="tag t1">給成</span>應給此藥，卻給成右邊的藥　'
+    '<span class="tag t2">應給</span>應給右邊的藥，卻給成此藥　'
+    '<span class="tag t3">數量錯等</span>品項正確</div>')
+
+
+def _brand_html_table(df):
+    """疑似換廠表格（HTML，可換行）：每個配錯對象一行。"""
+    import html as _h
+    css = _TABLE_CSS
+    legend = _PARTNER_LEGEND
+    head = ("<tr><th>變化</th><th>新名稱</th><th>舊名稱</th><th>換名後跟誰配錯</th>"
+            "<th>新名稱<br>首次出現</th><th>換名前<br>次數</th><th>換名後<br>次數</th>"
+            "<th>換名前<br>月均</th><th>換名後<br>月均</th><th>每月趨勢<br>（最近 12 個月）</th></tr>")
+    rows = []
+    for _, r in df.iterrows():
+        warn = r["變化"] != "—"
+        rows.append(
+            f'<tr class="{"warn" if warn else ""}">'
+            f'<td style="white-space:nowrap">{"⚠️ 換名後<br>錯誤變多" if warn else "—"}</td>'
+            f'<td class="nm"><b>{_h.escape(r["新名稱"])}</b></td>'
+            f'<td class="nm" style="color:#64748b">{_h.escape(r["舊名稱"])}</td>'
+            f'<td class="pt">{_partner_cell(r["換名後跟誰配錯"])}</td>'
+            f'<td class="num">{r["新名稱首次出現"]}</td>'
+            f'<td class="num">{r["換名前次數"]} 次</td>'
+            f'<td class="num"><b>{r["換名後次數"]} 次</b></td>'
+            f'<td class="num">{r["換名前月均"]:.2f}</td>'
+            f'<td class="num"><b>{r["換名後月均"]:.2f}</b></td>'
+            f'<td>{_spark_svg(r["每月趨勢"], "#b45309" if warn else "#1e3a8a")}</td></tr>'
+        )
+    return (css + legend + '<div class="bt-wrap"><table class="bt">' + head + "".join(rows)
+            + "</table></div>")
+
+
+_STATUS_COLOR = {"🆕 新出現": "#b91c1c", "📈 上升": "#c2410c", "🔁 持續高發": "#1e3a8a"}
+
+
+def _alert_html_table(df, kind, r_lbl, b_lbl, recent_n, base_n, brand_since=None):
+    """
+    近期警示表（HTML，可換行）。kind="pair"：藥品組合；kind="drug"：單一藥品＋近期跟誰配錯。
+    每月趨勢：灰藍 = 前期，紅色底 = 近期。
+    """
+    import html as _h
+    brand_since = brand_since or {}
+    first_cols = ("<th>狀態</th><th>藥品 A</th><th>藥品 B</th>" if kind == "pair"
+                  else "<th>狀態</th><th>藥品名稱</th><th>近期跟誰配錯</th>")
+    head = (f"<tr>{first_cols}"
+            f'<th class="rc">近期次數<br><span style="font-weight:400">{r_lbl}（{recent_n} 個月）</span></th>'
+            f'<th>前期次數<br><span style="font-weight:400">{b_lbl}（{base_n} 個月）</span></th>'
+            "<th>每月平均<br><span style=\"font-weight:400\">（次/月）</span></th><th>近期 ÷ 前期</th>"
+            f"<th>每月趨勢<br><span style=\"font-weight:400\">紅底 = 近期</span></th><th>最近一次</th></tr>")
+    rows = []
+    for _, r in df.iterrows():
+        x = r["倍數"]
+        ratio = "前期 0 次" if x == float("inf") else f"{x:.1f} 倍"
+        stc = _STATUS_COLOR.get(r["狀態"], "#0f172a")
+        if kind == "pair":
+            mid = (f'<td class="nm"><b>{_h.escape(r["藥品A"])}</b></td>'
+                   f'<td class="nm"><b>{_h.escape(r["藥品B"])}</b></td>')
+        else:
+            tag = ""
+            if r["藥品代碼"] in brand_since:
+                tag = (f'<br><span class="tag" style="background:#fef3c7;color:#92400e">'
+                       f'🏭 {brand_since[r["藥品代碼"]]} 起換商品名</span>')
+            mid = (f'<td class="nm"><b>{_h.escape(r["藥品名稱"])}</b>{tag}</td>'
+                   f'<td class="pt">{_partner_cell(r["近期跟誰配錯"])}</td>')
+        last = pd.to_datetime(r["最近發生"]).strftime("%Y-%m-%d")
+        rows.append(
+            f'<tr><td class="st" style="color:{stc}">{r["狀態"]}</td>{mid}'
+            f'<td class="num" style="background:#fef2f2"><b>{r["近期次數"]} 次</b></td>'
+            f'<td class="num">{r["前期次數"]} 次</td>'
+            f'<td class="num" style="white-space:nowrap">'
+            f'<span style="color:#991b1b">近期 <b>{r["近期月均"]:.2f}</b></span>'
+            f'<span style="color:#94a3b8">｜</span>前期 {r["前期月均"]:.2f}</td>'
+            f'<td class="num"><b>{ratio}</b></td>'
+            f'<td>{_spark_svg(r["每月趨勢"], "#64748b", recent_n=recent_n)}</td>'
+            f'<td class="num">{last}</td></tr>')
+    legend = _PARTNER_LEGEND if kind == "drug" else ""
+    return (_TABLE_CSS + legend + '<div class="bt-wrap"><table class="bt">' + head + "".join(rows)
+            + "</table></div>")
+
+
+@st.cache_data
+def _alert_excel(pair_df, drug_df, brand_df):
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        for name, d in [("上升的藥品組合", pair_df), ("上升的單一藥品", drug_df), ("疑似換廠", brand_df)]:
+            d = d.drop(columns=["每月趨勢", "藥品代碼"], errors="ignore")
+            (d if len(d) else pd.DataFrame({"說明": ["無符合條件的資料"]})).to_excel(
+                w, sheet_name=name, index=False)
+    return buf.getvalue()
+
+
+with tab_alert:
+    try:
+        _a_last = df_all["開藥日"].max().to_period("M")
+        with st.container(border=True):
+            _a1, _a2, _a3 = st.columns(3)
+            with _a1:
+                _a_recent = st.selectbox("「近期」的長度", [3, 6], index=0, key="alert_recent",
+                                         format_func=lambda m: f"最近 {m} 個月")
+            with _a2:
+                _a_min = st.number_input("近期至少發生幾次才列入", min_value=2, max_value=10,
+                                         value=3, step=1, key="alert_min")
+            with _a3:
+                _a_ratio = st.selectbox("「上升」的門檻", [1.5, 2.0, 3.0], index=1, key="alert_ratio",
+                                        format_func=lambda x: f"近期月均 ≥ 前期的 {x:g} 倍")
+        _a_base = 12 - _a_recent
+        _r_start = _a_last - (_a_recent - 1)
+        _b_start = _r_start - _a_base
+        _r_lbl = f"{_r_start.strftime('%Y-%m')}～{_a_last.strftime('%Y-%m')}"
+        _b_lbl = f"{_b_start.strftime('%Y-%m')}～{(_r_start - 1).strftime('%Y-%m')}"
+        _trend_lbl = f"每月趨勢（{_b_start.strftime('%Y-%m')} 起 12 個月）"
+
+        _al_pairs = get_rising_pair_alerts(df_all, _a_recent, _a_base, int(_a_min), float(_a_ratio))
+        _al_drugs = get_rising_drug_alerts(df_all, _a_recent, _a_base, int(_a_min), float(_a_ratio))
+        _al_brand = detect_brand_changes(df_all, lookback_months=12)
+
+        def _n(d, status):
+            return int((d["狀態"] == status).sum()) if len(d) else 0
+
+        _brand_warn = _al_brand[_al_brand["變化"] != "—"] if len(_al_brand) else _al_brand
+        with st.container(border=True):
+            _section_title("⚠️", "近期警示清單", "「近期」與「前期」怎麼算：")
+            _ex = ""
+            if len(_al_pairs) and (_al_pairs["狀態"] == "📈 上升").any():
+                _e = _al_pairs[_al_pairs["狀態"] == "📈 上升"].iloc[0]
+                _ex = (f"<div style='margin-top:6px'>例：<b>{_e['藥品A']} ⇄ {_e['藥品B']}</b>　"
+                       f"近期 {_e['近期次數']} 次 ÷ {_a_recent} 個月 = 每月 {_e['近期月均']:.2f} 次；"
+                       f"前期 {_e['前期次數']} 次 ÷ {_a_base} 個月 = 每月 {_e['前期月均']:.2f} 次；"
+                       f"{_e['近期月均']:.2f} ÷ {_e['前期月均']:.2f} = <b>{_e['倍數']:.1f} 倍</b> → 📈 上升</div>")
+            st.markdown(
+                f"""<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;
+                padding:12px 16px;font-size:0.92rem;color:#334155;line-height:1.7;margin-bottom:12px">
+                以資料最後一個月（{_a_last.strftime('%Y-%m')}）往回算 12 個月，切成兩段：<br>
+                <span style="background:#fee2e2;color:#991b1b;padding:1px 8px;border-radius:4px;font-weight:600">
+                近期 {_r_lbl}（{_a_recent} 個月）</span>　vs　
+                <span style="background:#e2e8f0;color:#334155;padding:1px 8px;border-radius:4px;font-weight:600">
+                前期 {_b_lbl}（{_a_base} 個月）</span><br>
+                兩段月數不同，所以各自除以月數、用<b>每月平均</b>比較。
+                🆕 新出現 = 前期 0 次、近期 ≥ {int(_a_min)} 次；
+                📈 上升 = 近期每月平均 ≥ 前期的 {_a_ratio:g} 倍；
+                🔁 持續高發 = 近期 ≥ {int(_a_min)} 次但沒有明顯上升。
+                {_ex}</div>""",
+                unsafe_allow_html=True,
+            )
+            _m1, _m2, _m3, _m4 = st.columns(4)
+            _m1.metric("🆕 新出現的組合", f"{_n(_al_pairs, '🆕 新出現')} 組")
+            _m2.metric("📈 上升的組合", f"{_n(_al_pairs, '📈 上升')} 組")
+            _m3.metric("📈 上升的單一藥品", f"{_n(_al_drugs, '🆕 新出現') + _n(_al_drugs, '📈 上升')} 項")
+            _m4.metric("⚠️ 疑似換廠後錯誤變多", f"{len(_brand_warn)} 項")
+
+        _trend_col = st.column_config.BarChartColumn(_trend_lbl, y_min=0, width="medium",
+                                                     help="每根柱子是一個月的錯誤次數，最右邊是最近一個月")
+        _alert_cfg = {
+            "近期次數": st.column_config.NumberColumn(f"近期次數（{_a_recent} 個月）", format="%d 次"),
+            "前期次數": st.column_config.NumberColumn(f"前期次數（{_a_base} 個月）", format="%d 次"),
+            "近期月均": st.column_config.NumberColumn("近期月均", format="%.2f"),
+            "前期月均": st.column_config.NumberColumn("前期月均", format="%.2f"),
+            "倍數": st.column_config.TextColumn("近期 ÷ 前期"),
+            "每月趨勢": _trend_col,
+            "最近發生": st.column_config.TextColumn("最近一次發生"),
+            "藥品A": st.column_config.TextColumn("藥品 A", width="medium"),
+            "藥品B": st.column_config.TextColumn("藥品 B", width="medium"),
+            "藥品名稱": st.column_config.TextColumn("藥品名稱", width="large"),
+        }
+
+        # ── 1. 藥品組合 ────────────────────────────────────────────────────
+        with st.container(border=True):
+            _section_title("🔁", "錯誤上升的藥品組合（A⇄B）",
+                           "只計拿錯藥；A→B 與 B→A 合併。建議優先檢查 🆕 與 📈 的組合：儲位是否相鄰、外觀是否相似。")
+            if _al_pairs.empty:
+                st.info("目前沒有符合條件的藥品組合。可以把「近期至少發生幾次」調低再看看。")
+            else:
+                st.markdown(_alert_html_table(_al_pairs, "pair", _r_lbl, _b_lbl, _a_recent, _a_base),
+                            unsafe_allow_html=True)
+
+        # ── 2. 單一藥品 ────────────────────────────────────────────────────
+        with st.container(border=True):
+            _section_title("💊", "錯誤上升的單一藥品，及近期跟誰配錯",
+                           "以單一藥品計次（該藥是對的藥或錯的藥都算），並列出近期跟哪些藥配錯。"
+                           "🏭 = 最近換過商品名（疑似換廠）。")
+            if _al_drugs.empty:
+                st.info("目前沒有符合條件的藥品。")
+            else:
+                _sw = dict(zip(_al_brand["藥品代碼"], _al_brand["新名稱首次出現"])) if len(_al_brand) else {}
+                st.markdown(_alert_html_table(_al_drugs, "drug", _r_lbl, _b_lbl, _a_recent, _a_base,
+                                              brand_since=_sw), unsafe_allow_html=True)
+
+        # ── 3. 疑似換廠 ────────────────────────────────────────────────────
+        with st.container(border=True):
+            _section_title(
+                "🏭", "疑似換廠 / 換商品名（最近 12 個月）",
+                "同一個藥品代碼，括號內的商品名前後不同（例如 Celebrex → Celecolen）。"
+                "資料只有錯誤紀錄，「新名稱首次出現」是新名稱第一次出現在錯誤紀錄的月份，"
+                "不一定是實際換廠日，請以藥庫換廠紀錄確認。"
+                "⚠️ = 換名後每月平均錯誤達換名前的 1.5 倍以上，且換名後至少 2 次。",
+            )
+            if _al_brand.empty:
+                st.info("最近 12 個月沒有偵測到同代碼換商品名的藥品。")
+            else:
+                st.markdown(_brand_html_table(_al_brand), unsafe_allow_html=True)
+
+                # ── 換名後的錯誤明細：選一個藥看每一筆跟誰配錯 ─────────────────
+                st.markdown("**🔎 換名後的錯誤明細**")
+                _bopts = {f"{r['變化'].replace('—', '　').strip()} {r['新名稱']}（{r['新名稱首次出現']} 起，{r['換名後次數']} 次）".strip():
+                          (r["藥品代碼"], r["新名稱首次出現"]) for _, r in _al_brand.iterrows()}
+                _bsel = st.selectbox("選擇藥品", list(_bopts.keys()), key="alert_brand_sel")
+                _bcode, _bsince = _bopts[_bsel]
+                _bdet = get_drug_errors_after(df_all, _bcode, _bsince)
+                if _bdet.empty:
+                    st.info("換名後沒有錯誤紀錄。")
+                else:
+                    _bsum = _bdet[_bdet["方向"] != "數量錯等"].groupby(["方向", "配錯對象"]).size()
+                    if len(_bsum):
+                        _bsum = _bsum.rename("次數").reset_index().sort_values("次數", ascending=False)
+                        st.dataframe(
+                            _bsum,
+                            column_config={
+                                "方向": st.column_config.TextColumn("方向", width="medium"),
+                                "配錯對象": st.column_config.TextColumn("跟誰配錯", width="large"),
+                                "次數": st.column_config.NumberColumn("次數", format="%d 次"),
+                            },
+                            use_container_width=True, hide_index=True,
+                        )
+                    _n_qty = int((_bdet["方向"] == "數量錯等").sum())
+                    if _n_qty:
+                        st.caption(f"另有 {_n_qty} 筆品項正確、只是數量錯等的錯誤（見下方明細）。")
+                    with st.expander(f"每一筆明細（{len(_bdet)} 筆）"):
+                        st.dataframe(_bdet, use_container_width=True, hide_index=True,
+                                     column_config={"配錯對象": st.column_config.TextColumn("跟誰配錯", width="large")})
+
+        st.download_button(
+            f"⬇ 下載近期警示清單（近期 {_r_lbl}）.xlsx",
+            data=_alert_excel(_alert_view(_al_pairs) if len(_al_pairs) else _al_pairs,
+                              _alert_view(_al_drugs) if len(_al_drugs) else _al_drugs, _al_brand),
+            file_name=f"近期警示清單_{_r_lbl.replace('～', '_')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    except Exception as e:
+        logger.error("Tab 近期警示 處理失敗：%s", e, exc_info=True)
+        st.warning(f"近期警示處理失敗：{e}")
 
 
 # ── Tab 3：新人錯誤 ───────────────────────────────────────────────────────────

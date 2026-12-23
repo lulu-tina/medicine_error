@@ -6,8 +6,8 @@
 
 | 放什麼 | 放在哪裡 | 公開？ |
 |---|---|---|
-| 程式碼 | GitHub `HAO-HSIANG1/medicine_error`（現有的 repo） | 可公開，裡面沒有資料 |
-| 每月 Excel | GitHub **私人** repo，例如 `HAO-HSIANG1/medicine_error_data` | **一定要設成 Private** |
+| 程式碼 | GitHub `lulu-tina/medicine_error`（現有的 repo） | 可公開，裡面沒有資料 |
+| 每月 Excel | GitHub **私人** repo，例如 `lulu-tina/medicine_error_data` | **一定要設成 Private** |
 | 網站 | Streamlit Community Cloud | 知道網址的人都能看；上傳和刪除要密碼 |
 
 Streamlit Cloud 主機的硬碟重新啟動就會清空，所以 Excel 不能存在網站本身，要存在私人 repo。
@@ -35,7 +35,7 @@ Streamlit Cloud 主機的硬碟重新啟動就會清空，所以 Excel 不能存
 ### 4. 在 Streamlit Cloud 建立網站
 1. 到 <https://share.streamlit.io>，用 GitHub 帳號登入
 2. **Create app → Deploy a public app from GitHub**
-3. Repository：`HAO-HSIANG1/medicine_error`，Branch：`main`，Main file path：`app.py`
+3. Repository：`lulu-tina/medicine_error`，Branch：`main`，Main file path：`app.py`
 4. App URL 可自訂，例如 `femh-dispensing-error`
 5. 打開 **Advanced settings → Secrets**，貼上以下內容（換成你自己的值）：
 
@@ -43,7 +43,7 @@ Streamlit Cloud 主機的硬碟重新啟動就會清空，所以 Excel 不能存
 upload_password = "自己設定一組上傳密碼"
 
 [github_storage]
-repo   = "HAO-HSIANG1/medicine_error_data"
+repo   = "lulu-tina/medicine_error_data"
 token  = "github_pat_xxxxxxxxxxxxxxxx"
 branch = "main"
 path   = "data"
